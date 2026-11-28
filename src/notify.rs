@@ -571,35 +571,26 @@ pub async fn watch(app: Shared) {
 /// in sweeps, a stall adds one sweep, so it delays a real offline alert by its
 /// length, as a hub restart does.
 ///
-/// The sweep after a held-up one runs a whole `SWEEP` after it ends rather
-/// than at once. The held-up sweep takes its online list on release, so a node
-/// lost during the stall is first seen absent then; with the next sweep run at
-/// once and the one after it back on the original 30 s grid, the first 1-30 s
-/// after release would count 60 s toward its grace period.
+/// Each sweep runs a whole `SWEEP` after the last one ended, not on a fixed
+/// grid. A held-up sweep takes its online list on release, so a node lost
+/// during the stall is first seen absent then; a sweep run sooner after it
+/// would count `SWEEP` toward the grace period for less time than that.
 struct Pace {
-    ticker: tokio::time::Interval,
-    /// When the last sweep was due to start.
-    due: tokio::time::Instant,
     sweeps: i64,
 }
 
 impl Pace {
     fn new() -> Self {
-        let ticker = tokio::time::interval(SWEEP);
-        Self { ticker, due: tokio::time::Instant::now(), sweeps: 0 }
+        Self { sweeps: 0 }
     }
 
     /// Waits for the next sweep and returns its time in seconds on the sweep
     /// clock. Sweeps lie exactly `SWEEP` apart on it, so a grace period of
     /// whole sweeps is never cut short by a rounded second.
     async fn next(&mut self) -> i64 {
-        // A sweep that ran past the next one's slot restarts the interval from
-        // its end, so no tick is ever missed and the interval's catch-up
-        // behaviour never applies.
-        if self.due.elapsed() >= SWEEP {
-            self.ticker.reset();
+        if self.sweeps > 0 {
+            tokio::time::sleep(SWEEP).await;
         }
-        self.due = self.ticker.tick().await;
         let at = self.sweeps * SWEEP.as_secs() as i64;
         self.sweeps += 1;
         at
@@ -894,7 +885,8 @@ mod tests {
     }
 
     /// A stall, during which agents cannot reconnect, counts as one sweep toward
-    /// an absence, and the sweep after it runs a whole `SWEEP` after release.
+    /// an absence, and the sweep after it runs a whole `SWEEP` after release,
+    /// however short the hold-up.
     #[tokio::test(start_paused = true)]
     async fn a_stall_counts_as_one_sweep() {
         let mut pace = Pace::new();
@@ -908,6 +900,11 @@ mod tests {
         assert_eq!(released.elapsed(), SWEEP, "a whole sweep after release, not at once");
         assert_eq!(pace.next().await, 90);
         assert_eq!(released.elapsed(), 2 * SWEEP, "and SWEEP apart from then on");
+        // A hold-up shorter than a sweep still leaves a whole sweep after it.
+        tokio::time::advance(Duration::from_secs(20)).await;
+        let released = tokio::time::Instant::now();
+        assert_eq!(pace.next().await, 120);
+        assert_eq!(released.elapsed(), SWEEP, "a whole sweep after a short hold-up too");
     }
 
     /// A node already away when a stall begins is not announced the moment it
