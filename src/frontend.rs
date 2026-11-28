@@ -315,9 +315,11 @@ fn disk(root: &Path, requested: &str, known: Option<&str>, shell: Shell) -> Opti
     if let Some(data) = read_inside(root, path) {
         return Some(page(path, data, known, shell));
     }
-    // None rather than a 404: an external theme lacking the file defers to the
-    // built-in one, which issues the refusal.
-    if is_asset(path) {
+    // None rather than a 404 or the shell: an external theme lacking a hashed
+    // asset or an icon defers to the built-in one, which issues the asset's
+    // refusal and has an icon. The shell answering for an icon would leave the
+    // tab without one.
+    if is_asset(path) || ICON_PATHS.iter().any(|&(icon, _)| icon == path) {
         return None;
     }
     read_inside(root, "index.html").map(|data| page("index.html", data, known, shell))
@@ -1196,8 +1198,8 @@ mod tests {
     }
 
     /// A theme on disk answers the shell, its client routes and its own files,
-    /// with the shell's icons stamped as anywhere else; a hashed asset it lacks
-    /// comes from the built-in theme. A directory that cannot serve -- no
+    /// with the shell's icons stamped as anywhere else; a hashed asset or an
+    /// icon it lacks comes from the built-in theme. A directory that cannot serve -- no
     /// `dist/index.html`, or a theme or `dist` leading out of where it sits --
     /// is neither listed nor served, so selecting it shows the built-in theme.
     #[test]
@@ -1209,23 +1211,26 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, data).unwrap();
         };
-        let manifest = |short: &str| {
+        let manifest_json = |short: &str| {
             format!(
                 r#"{{"name":"{short}","short":"{short}","description":"","version":"1","author":"a","url":""}}"#
             )
         };
-        put("themes/aurora/theme.json", manifest("aurora").as_bytes());
+        put("themes/aurora/theme.json", manifest_json("aurora").as_bytes());
         put(
             "themes/aurora/dist/index.html",
-            br#"<html>aurora<link rel="icon" href="/favicon.svg" /></html>"#,
+            br#"<html>aurora<link rel="icon" href="/favicon.svg" /><link rel="apple-touch-icon" href="/apple-touch-icon.png" /></html>"#,
         );
         put("themes/aurora/dist/assets/app-1.js", br#"icon("/favicon.svg")"#);
-        put("themes/broken/theme.json", manifest("broken").as_bytes());
+        put("themes/aurora/dist/apple-touch-icon.png", b"aurora's own icon");
+        put("themes/broken/theme.json", manifest_json("broken").as_bytes());
         put("themes/broken/dist/assets/app-1.js", b"broken");
-        put("outside/escape/theme.json", manifest("escape").as_bytes());
+        put("outside/escape/theme.json", manifest_json("escape").as_bytes());
         put("outside/escape/dist/index.html", b"<html>escape</html>");
-        put("themes/inner/theme.json", manifest("inner").as_bytes());
+        put("outside/escape/dist/assets/app-1.js", b"escape");
+        put("themes/inner/theme.json", manifest_json("inner").as_bytes());
         put("outside/dist/index.html", b"<html>inner</html>");
+        put("outside/dist/assets/app-1.js", b"inner");
         std::os::unix::fs::symlink(tmp.0.join("outside/escape"), base.join("escape")).unwrap();
         std::os::unix::fs::symlink(tmp.0.join("outside/dist"), base.join("inner/dist")).unwrap();
 
@@ -1235,10 +1240,16 @@ mod tests {
         let get = |path: &str| {
             let response = block_on(serve(State(app.clone()), HeaderMap::new(), path.parse().unwrap()));
             let status = response.status();
+            let etag = response
+                .headers()
+                .get(header::ETAG)
+                .map(|v| v.to_str().unwrap().trim_matches('"').to_owned());
             let body = block_on(axum::body::to_bytes(response.into_body(), usize::MAX)).unwrap();
-            (status, String::from_utf8_lossy(&body).into_owned(), body.to_vec())
+            (status, String::from_utf8_lossy(&body).into_owned(), body.to_vec(), etag)
         };
+        let stamp = |path: &str| format!("/{path}?v={}", &get(&format!("/{path}")).3.unwrap()[..8]);
         let built_in = get("/").1;
+        let built_in_icon = get("/favicon.svg");
         // A release build serves the built-in assets from the packed table.
         let fallback = packed::THEME
             .iter()
@@ -1250,11 +1261,15 @@ mod tests {
         let file = get(&fallback).2;
 
         app.db.set("theme", "aurora").unwrap();
+        assert_eq!(get("/apple-touch-icon.png").1, "aurora's own icon");
+        assert_eq!(get("/favicon.svg").2, built_in_icon.2, "an icon the theme lacks is the built-in one");
         for route in ["/", "/node/7"] {
-            let (status, shell, _) = get(route);
+            let (status, shell, ..) = get(route);
             assert_eq!(status, StatusCode::OK);
             assert!(shell.starts_with("<html>aurora"), "{route}: {shell}");
-            assert!(shell.contains(r#"href="/favicon.svg?v="#), "{route}: {shell}");
+            for icon in ["favicon.svg", "apple-touch-icon.png"] {
+                assert!(shell.contains(&format!(r#"href="{}""#, stamp(icon))), "{route}: {shell}");
+            }
         }
         // Only the shell is rewritten.
         assert_eq!(get("/assets/app-1.js").1, r#"icon("/favicon.svg")"#);
