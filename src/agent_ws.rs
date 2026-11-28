@@ -191,12 +191,12 @@ macro_rules! report {
         /// was sent: a counter beyond `i64`, a fraction or a negative value is
         /// no reading rather than a different one. A field left out is `None`;
         /// one sent as `null` fails the parse like any other malformed figure.
-        /// `iface` alone is read by [`text`].
+        /// `iface` alone is read by [`iface_text`].
         #[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
         pub struct Report {
             #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
             boot_id: Option<serde_json::Value>,
-            #[serde(default, deserialize_with = "text", skip_serializing_if = "Option::is_none")]
+            #[serde(default, deserialize_with = "iface_text", skip_serializing_if = "Option::is_none")]
             iface: Option<String>,
             #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
             load: Option<[Number; 3]>,
@@ -252,13 +252,19 @@ where
     T::deserialize(d).map(Some)
 }
 
-/// Keeps a string and reads any other value, `null` included, as left out.
-/// The panel splits `iface` as text, and a number or an object there would
-/// break the page. Refusing the value instead would cost the report's
-/// figures, and in [`Report::sticky_of`] the new `boot_id` sent beside it.
-fn text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+/// The longest `iface` kept, in bytes. It goes out with every admin frame,
+/// so like the text of a hello it is bounded; sixty full-length interface
+/// names, each with its `-` and comma, fit.
+const IFACE_MAX: usize = 1024;
+
+/// Keeps a string of up to [`IFACE_MAX`] bytes and reads any other value,
+/// `null` included, as left out. The panel splits `iface` as text, and a
+/// number or an object there would break the page. Refusing the value instead
+/// would cost the report's figures, and in [`Report::sticky_of`] the new
+/// `boot_id` sent beside it.
+fn iface_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::String(s) if s.len() <= IFACE_MAX => Some(s),
         _ => None,
     })
 }
@@ -281,7 +287,7 @@ impl Report {
         struct Sticky {
             #[serde(default, deserialize_with = "present")]
             boot_id: Option<serde_json::Value>,
-            #[serde(default, deserialize_with = "text")]
+            #[serde(default, deserialize_with = "iface_text")]
             iface: Option<String>,
             #[serde(default, deserialize_with = "present")]
             mem_total: Option<Number>,
@@ -2165,7 +2171,14 @@ mod tests {
         let first =
             json!({"boot_id": "b0", "iface": "eth0", "cpu": 1.0, "net_rx_total": 10, "net_tx_total": 10});
         dispatch(&app, id, "ip", &report(first), &mut session, at_ms(0)).unwrap();
-        let odd = [json!(7), json!({"name": "eth1"}), json!(["eth1"]), json!(true), json!(null)];
+        let odd = [
+            json!(7),
+            json!({"name": "eth1"}),
+            json!(["eth1"]),
+            json!(true),
+            json!(null),
+            json!("e".repeat(IFACE_MAX + 1)),
+        ];
         for (i, iface) in (1u64..).zip(odd) {
             let epoch = format!("b{i}");
             let next = json!({"boot_id": epoch, "iface": iface, "cpu": 2.0, "net_rx_total": 20,
