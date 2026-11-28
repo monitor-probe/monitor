@@ -11,7 +11,15 @@ use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::RuntimeFlavor;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+
+use crate::recurring::Recurring;
+
+/// The SQLite error code anywhere in `e`'s chain, to tell kinds of failure
+/// apart by.
+pub fn error_code(e: &anyhow::Error) -> Option<rusqlite::ErrorCode> {
+    e.chain().find_map(|cause| cause.downcast_ref::<rusqlite::Error>()?.sqlite_error_code())
+}
 
 /// A string an agent reported, cut down to what may be shown. Control
 /// characters break the panel's rows, and the characters markup is made of are
@@ -43,22 +51,10 @@ pub struct Db {
     conn: Mutex<Connection>,
     /// Set when the reports' batch was rolled back; see [`Db::batch_lost`].
     lost: AtomicBool,
-    /// The run of failed commits of the reports' batch under way, if any; see
+    /// Commits of the reports' batch failing one after another; see
     /// [`Db::settle`].
-    failing: Mutex<Option<Failing>>,
+    failing: Recurring,
 }
-
-/// Commits of the reports' batch failing one after another.
-struct Failing {
-    since: std::time::Instant,
-    /// Batches rolled back since `since`.
-    batches: u64,
-    /// The kind of error last warned of, and when.
-    warned: Option<(Option<rusqlite::ErrorCode>, std::time::Instant)>,
-}
-
-/// How often commits that keep failing are warned of again.
-const FAILING_REMINDER: std::time::Duration = std::time::Duration::from_secs(3600);
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
@@ -1084,7 +1080,12 @@ impl Db {
             file if file.is_empty() => None,
             file => Some(Mutex::new(read_only(&file)?)),
         };
-        Ok(Self { reader, conn: Mutex::new(conn), lost: AtomicBool::new(false), failing: Mutex::new(None) })
+        Ok(Self {
+            reader,
+            conn: Mutex::new(conn),
+            lost: AtomicBool::new(false),
+            failing: Recurring::new("committing the reports' writes"),
+        })
     }
 
     /// The writer, with the reports' batch committed first: a transaction of
@@ -1139,45 +1140,18 @@ impl Db {
     /// rather than left open, where every later write would join a transaction
     /// that cannot commit.
     ///
-    /// A failure is logged as a warning when it starts, when the kind of error
-    /// changes and once every [`FAILING_REMINDER`] while it lasts, the others at
-    /// debug, and the next commit that succeeds at info with how many batches
-    /// were lost. A full disk fails every batch until it is cleared, and a
-    /// warning each [`BATCH`] would be 86 400 journal lines a day.
+    /// A full disk fails every batch until it is cleared, and is logged as a
+    /// [`Recurring`] failure rather than once each [`BATCH`].
     fn settle(&self, conn: &Connection) {
         if conn.is_autocommit() {
             return;
         }
-        let mut failing = self.failing.lock().unwrap_or_else(|e| e.into_inner());
         match conn.execute_batch("COMMIT") {
             Ok(()) => {
-                if let Some(run) = failing.take() {
-                    info!(
-                        "committing the reports' writes succeeded again, after {} batches rolled back over {} s",
-                        run.batches,
-                        run.since.elapsed().as_secs()
-                    );
-                }
+                self.failing.succeeded();
             }
             Err(e) => {
-                let now = std::time::Instant::now();
-                let run = failing.get_or_insert(Failing { since: now, batches: 0, warned: None });
-                run.batches += 1;
-                let kind = e.sqlite_error_code();
-                match run.warned {
-                    Some((last, at)) if last == kind && at.elapsed() < FAILING_REMINDER => {
-                        debug!("committing the reports' writes failed: {e:#}");
-                    }
-                    _ => {
-                        warn!(
-                            "committing the reports' writes failed, {} batches rolled back over {} s: {e:#}; \
-                             while it keeps failing the same way, a warning each hour and the rest at debug",
-                            run.batches,
-                            run.since.elapsed().as_secs()
-                        );
-                        run.warned = Some((kind, now));
-                    }
-                }
+                self.failing.failed(e.sqlite_error_code(), &e);
                 let _ = conn.execute_batch("ROLLBACK");
                 self.lost.store(true, Ordering::SeqCst);
             }
@@ -3331,8 +3305,7 @@ mod tests {
     }
 
     /// A batch that fails to commit is rolled back, every time the failure
-    /// repeats, which is warned of again only an hour on; the first batch after
-    /// it clears commits as usual and ends the run of failures.
+    /// repeats, and the first batch after it clears commits as usual.
     #[test]
     fn a_batch_that_fails_to_commit_is_rolled_back_and_the_next_one_commits() {
         let scratch = Scratch::new();
@@ -3340,9 +3313,7 @@ mod tests {
         let id = db.create_node(&Node { name: "n".into(), ..Default::default() }, "token").unwrap();
         let rows =
             |c: &Connection| c.query_row("SELECT count(*) FROM metric", [], |r| r.get::<_, i64>(0)).unwrap();
-        let warned = || db.failing.lock().unwrap().as_ref().and_then(|run| run.warned).map(|(_, at)| at);
-        let mut first = None;
-        for (n, ts) in (1..).zip([60, 120, 180]) {
+        for (n, ts) in (1..).zip([60, 120]) {
             db.insert_metric(id, ts, &serde_json::json!({"cpu": 1.0})).unwrap();
             // A deferred foreign key is checked at COMMIT, so the commit itself
             // fails, as it does on a full disk, rather than the statement.
@@ -3353,27 +3324,14 @@ mod tests {
                 ))
                 .unwrap();
             db.commit_batch();
-            assert_eq!(db.failing.lock().unwrap().as_ref().map(|run| run.batches), Some(n));
+            assert_eq!(db.failing.failures(), n, "the failure is recorded");
             assert!(db.batch_lost(), "the batch is rolled back");
             assert!(db.current().is_autocommit(), "and not left open");
-            match n {
-                1 => first = warned(),
-                2 => {
-                    assert_eq!(warned(), first, "a repeat is not warned of");
-                    // As if the first warning were an hour old.
-                    let mut failing = db.failing.lock().unwrap();
-                    let run = failing.as_mut().unwrap();
-                    run.warned = run.warned.map(|(kind, at)| (kind, at - FAILING_REMINDER));
-                }
-                _ => assert!(warned() >= first, "an hour on, it is warned of again"),
-            }
         }
-        assert!(first.is_some());
         assert_eq!(rows(&read_only(&scratch.0).unwrap()), 0);
 
-        db.insert_metric(id, 240, &serde_json::json!({"cpu": 1.0})).unwrap();
+        db.insert_metric(id, 180, &serde_json::json!({"cpu": 1.0})).unwrap();
         db.commit_batch();
-        assert!(db.failing.lock().unwrap().is_none(), "a commit that succeeds ends the run");
         assert!(!db.batch_lost());
         assert_eq!(rows(&read_only(&scratch.0).unwrap()), 1);
     }

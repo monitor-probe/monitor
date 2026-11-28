@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::api::{answer, Admin};
+use crate::recurring::Recurring;
 use crate::{App, Shared};
 
 /// One alert. `node` lists the node names it concerns, comma-separated, and is
@@ -532,7 +533,6 @@ pub(crate) const TRAFFIC_ALERTED: &str = "traffic_alerted";
 
 /// Sweep state that need not outlive the process, in the monotonic seconds
 /// `sweep` is given as `steady`.
-#[derive(Default)]
 pub struct Watch {
     /// Per absent node, when a sweep first found it absent. Absence is measured
     /// from here rather than from `last_seen`, which an agent reporting every few
@@ -544,18 +544,37 @@ pub struct Watch {
     /// Per node, when it last returned from an absence longer than the grace
     /// period. Absences shorter than that, such as an agent restart, do not count.
     returned: HashMap<i64, i64>,
+    /// The traffic section of a sweep, which fails apart from the rest of it.
+    steps: Recurring,
+}
+
+impl Default for Watch {
+    fn default() -> Self {
+        Self {
+            absent: HashMap::new(),
+            returned: HashMap::new(),
+            steps: Recurring::new("recording the traffic steps announced"),
+        }
+    }
 }
 
 pub async fn watch(app: Shared) {
     let mut watch = Watch::default();
+    // A sweep that cannot read the database fails every 30 s until it can.
+    let failures = Recurring::new("the notification sweep");
     let mut pace = Pace::new();
     loop {
         let steady = pace.next().await;
         let now = Utc::now().timestamp();
         // Synchronous database work, kept off the runtime threads like a report.
         match tokio::task::block_in_place(|| sweep(&app, &mut watch, now, steady)) {
-            Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
-            Err(e) => warn!("notification sweep failed: {e:#}"),
+            Ok(notes) => {
+                failures.succeeded();
+                notes.into_iter().for_each(|note| send(&app, note));
+            }
+            Err(e) => {
+                failures.failed(crate::db::error_code(&e), &e);
+            }
         }
     }
 }
@@ -665,7 +684,7 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let stored = match app.db.lookup(TRAFFIC_ALERTED) {
         Ok(stored) => stored,
         Err(e) => {
-            warn!("reading the traffic steps announced failed: {e:#}");
+            watch.steps.failed(("read", crate::db::error_code(&e)), e.context("reading them"));
             return Ok(notes);
         }
     };
@@ -717,10 +736,11 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let state = serde_json::to_string(&alerted)?;
     if stored.as_ref() != Some(&state) {
         if let Err(e) = app.db.set(TRAFFIC_ALERTED, &state) {
-            warn!("saving the traffic steps announced failed: {e:#}");
+            watch.steps.failed(("save", crate::db::error_code(&e)), e.context("saving them"));
             return Ok(notes);
         }
     }
+    watch.steps.succeeded();
     notes.extend(batch("traffic", "⚠️", "流量提醒", metered));
     Ok(notes)
 }
