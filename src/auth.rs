@@ -763,9 +763,56 @@ mod tests {
                 res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
             assert!(!set.iter().any(|c| c.starts_with(&format!("{COOKIE}="))));
             let reason = format!("{FAILURE_COOKIE}={}", urlencode("登录已过期，请从登录页重新开始"));
-            let failure = set.iter().find(|c| c.starts_with(&reason)).expect("the reason rides in a cookie");
+            let failure = set
+                .iter()
+                .find(|c| c.starts_with(&format!("{reason};")))
+                .expect("the reason rides in a cookie");
             // The sign-in page reads it from script, on the panel's path only.
             assert!(!failure.contains("HttpOnly") && failure.contains("; Path=/admin;"), "{failure}");
+        }
+    }
+
+    /// A callback refused before GitHub names an account carries its own reason
+    /// back, ends the sign-in it belonged to and joins the one recurring
+    /// failure. The `error` cases are refused before the state is checked; the
+    /// others pass that check. An unconfigured hub refuses before any request to
+    /// GitHub, so a real code reaches `exchange` without touching the network.
+    #[tokio::test]
+    async fn a_callback_refused_before_github_names_an_account_carries_its_own_reason() {
+        let app = shared();
+        let cases = [
+            (
+                Callback { error: Some("access_denied".into()), ..Default::default() },
+                "在 GitHub 上取消了授权",
+            ),
+            (
+                Callback { error: Some("redirect_uri_mismatch".into()), ..Default::default() },
+                "GitHub 拒绝了这次登录，原因见 hub 日志",
+            ),
+            (Callback { code: None, ..Default::default() }, "GitHub 没有返回授权码，请重新登录"),
+            (
+                Callback { code: Some(String::new()), ..Default::default() },
+                "GitHub 没有返回授权码，请重新登录",
+            ),
+            (Callback { code: Some("code".into()), ..Default::default() }, "没有配置 GitHub 登录"),
+        ];
+        for (n, (query, reason)) in cases.into_iter().enumerate() {
+            let query = Callback { state: Some("abc".into()), ..query };
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, format!("{STATE_COOKIE}=abc").parse().unwrap());
+            let res = github_callback(State(app.clone()), peer(), headers, Query(query)).await;
+            assert_eq!(res.headers()[header::LOCATION], "/admin/nodes", "{reason}");
+            let set: Vec<_> =
+                res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
+            assert!(!set.iter().any(|c| c.starts_with(&format!("{COOKIE}="))), "{reason}");
+            let expected = format!("{FAILURE_COOKIE}={};", urlencode(reason));
+            assert!(set.iter().any(|c| c.starts_with(&expected)), "{reason}: {set:?}");
+            let cleared = format!("{STATE_COOKIE}=;");
+            assert!(
+                set.iter().any(|c| c.starts_with(&cleared) && c.contains("Max-Age=0")),
+                "{reason}: {set:?}"
+            );
+            assert_eq!(app.github_callbacks.failures(), n as u64 + 1, "{reason}");
         }
     }
 
