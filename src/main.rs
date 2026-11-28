@@ -30,6 +30,7 @@ mod auth;
 mod db;
 mod frontend;
 mod notify;
+mod recurring;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -507,8 +508,8 @@ const NOFILE_TARGET: u64 = 65_536;
 /// one. systemd and Docker start a process at a soft limit of 1024, which Rust
 /// does not raise as Go does: with about a thousand connections `accept` fails
 /// with EMFILE and the hub stops answering (measured: 846 of 1000 agents
-/// connected, `/api/me` unanswered). [`accept_failed`] logs each such failure
-/// and pauses before the next accept.
+/// connected, `/api/me` unanswered). [`accept_failed`] logs such failures and
+/// pauses before the next accept.
 fn raise_open_files() {
     use rustix::process::{getrlimit, setrlimit, Resource};
     let mut limit = getrlimit(Resource::Nofile);
@@ -768,12 +769,16 @@ async fn serve(listener: tokio::net::TcpListener, router: Router) {
     http1.timer(TokioTimer::new());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(());
     let mut stop = std::pin::pin!(shutdown());
+    let accepts = recurring::Recurring::new("accepting a connection");
     loop {
         let (stream, peer) = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok(accepted) => accepted,
+                Ok(accepted) => {
+                    accepts.succeeded();
+                    accepted
+                }
                 Err(e) => {
-                    accept_failed(e).await;
+                    accept_failed(&accepts, e).await;
                     continue;
                 }
             },
@@ -817,11 +822,12 @@ const STALL: std::time::Duration = std::time::Duration::from_secs(60);
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An accept that failed for want of a descriptor would fail again at once,
-/// so the loop pauses rather than spin while connections close.
-async fn accept_failed(e: std::io::Error) {
+/// so the loop pauses rather than spin while connections close, and logs it
+/// as a [`recurring::Recurring`] failure rather than once a second.
+async fn accept_failed(accepts: &recurring::Recurring, e: std::io::Error) {
     use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset};
     if !matches!(e.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset) {
-        warn!("accept failed: {e}");
+        accepts.failed(e.raw_os_error(), &e);
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }

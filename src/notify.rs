@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::api::{answer, Admin};
+use crate::recurring::Recurring;
 use crate::{App, Shared};
 
 /// One alert. `node` lists the node names it concerns, comma-separated, and is
@@ -546,6 +547,12 @@ pub struct Watch {
     returned: HashMap<i64, i64>,
 }
 
+/// A sweep that cannot read the database fails every 30 s until it can.
+static SWEEP_FAILURES: Recurring = Recurring::new("the notification sweep");
+
+/// The traffic section of a sweep, which fails apart from the rest of it.
+static STEPS_FAILURES: Recurring = Recurring::new("recording the traffic steps announced");
+
 pub async fn watch(app: Shared) {
     let mut watch = Watch::default();
     let mut pace = Pace::new();
@@ -554,8 +561,13 @@ pub async fn watch(app: Shared) {
         let now = Utc::now().timestamp();
         // Synchronous database work, kept off the runtime threads like a report.
         match tokio::task::block_in_place(|| sweep(&app, &mut watch, now, steady)) {
-            Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
-            Err(e) => warn!("notification sweep failed: {e:#}"),
+            Ok(notes) => {
+                SWEEP_FAILURES.succeeded();
+                notes.into_iter().for_each(|note| send(&app, note));
+            }
+            Err(e) => {
+                SWEEP_FAILURES.failed(crate::db::error_code(&e), &e);
+            }
         }
     }
 }
@@ -665,7 +677,7 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let stored = match app.db.lookup(TRAFFIC_ALERTED) {
         Ok(stored) => stored,
         Err(e) => {
-            warn!("reading the traffic steps announced failed: {e:#}");
+            STEPS_FAILURES.failed(crate::db::error_code(&e), e.context("reading them"));
             return Ok(notes);
         }
     };
@@ -717,10 +729,11 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
     let state = serde_json::to_string(&alerted)?;
     if stored.as_ref() != Some(&state) {
         if let Err(e) = app.db.set(TRAFFIC_ALERTED, &state) {
-            warn!("saving the traffic steps announced failed: {e:#}");
+            STEPS_FAILURES.failed(crate::db::error_code(&e), e.context("saving them"));
             return Ok(notes);
         }
     }
+    STEPS_FAILURES.succeeded();
     notes.extend(batch("traffic", "⚠️", "流量提醒", metered));
     Ok(notes)
 }

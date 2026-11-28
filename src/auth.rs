@@ -22,6 +22,7 @@ use tokio::sync::Semaphore;
 use tracing::{info, warn};
 
 use crate::api::{answer, fail};
+use crate::recurring::Recurring;
 use crate::{App, Shown};
 
 pub const COOKIE: &str = "monitor_session";
@@ -269,11 +270,14 @@ pub async fn github_callback(
     // Reject a callback the browser did not initiate.
     let state = query.state.as_deref().unwrap_or_default();
     if state.is_empty() || cookie_value(&headers, STATE_COOKIE).as_deref() != Some(state) {
-        return sign_in_failed(&app, &headers, anyhow!(Shown("登录已过期，请从登录页重新开始".into())));
+        UNSOLICITED.failed("state", "it carries no state this browser was given");
+        return back_to_sign_in(&app, &headers, "登录已过期，请从登录页重新开始");
     }
     let Some(code) = query.code.as_deref().filter(|c| !c.is_empty()) else {
-        return sign_in_failed(&app, &headers, anyhow!(Shown("GitHub 没有返回授权码，请重新登录".into())));
+        UNSOLICITED.failed("code", "it carries no authorization code");
+        return back_to_sign_in(&app, &headers, "GitHub 没有返回授权码，请重新登录");
     };
+    UNSOLICITED.succeeded();
     let user = match github_login(&app, code).await {
         Ok(user) => user,
         Err(e) => return sign_in_failed(&app, &headers, e),
@@ -286,6 +290,10 @@ pub async fn github_callback(
     with_cookies(Redirect::to("/admin/nodes"), [clear_state(&app, &headers), session])
 }
 
+/// Callbacks no sign-in started here: anyone can send one, as often as they
+/// like, needing no GitHub account.
+static UNSOLICITED: Recurring = Recurring::new("checking a GitHub sign-in callback");
+
 /// Redirects the browser back to the sign-in page with the reason, rather than
 /// leaving a bare 401 at a callback URL offering no way forward. The reason is
 /// the error's [`Shown`] message, the same rule `api::fail` applies.
@@ -293,7 +301,14 @@ fn sign_in_failed(app: &App, headers: &HeaderMap, e: anyhow::Error) -> Response 
     // A rejected sign-in must leave a server-side record; the browser sees only
     // the redirect.
     warn!("GitHub sign-in rejected: {e:#}");
-    let reason = e.downcast_ref::<Shown>().map_or(crate::api::INTERNAL, |shown| shown.0.as_str());
+    back_to_sign_in(
+        app,
+        headers,
+        e.downcast_ref::<Shown>().map_or(crate::api::INTERNAL, |shown| shown.0.as_str()),
+    )
+}
+
+fn back_to_sign_in(app: &App, headers: &HeaderMap, reason: &str) -> Response {
     let cookie = failure_cookie(reason, app.secure_cookies(headers));
     with_cookies(Redirect::to("/admin/nodes"), [clear_state(app, headers), cookie])
 }
