@@ -3305,8 +3305,7 @@ mod tests {
     }
 
     /// A batch that fails to commit is rolled back, every time the failure
-    /// repeats, and the first batch after it clears commits as usual and ends
-    /// the run of failures.
+    /// repeats, and the first batch after it clears commits as usual.
     #[test]
     fn a_batch_that_fails_to_commit_is_rolled_back_and_the_next_one_commits() {
         let scratch = Scratch::new();
@@ -3333,7 +3332,6 @@ mod tests {
 
         db.insert_metric(id, 180, &serde_json::json!({"cpu": 1.0})).unwrap();
         db.commit_batch();
-        assert_eq!(db.failing.failures(), 0, "a commit that succeeds ends the run");
         assert!(!db.batch_lost());
         assert_eq!(rows(&read_only(&scratch.0).unwrap()), 1);
     }

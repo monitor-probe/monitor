@@ -87,6 +87,11 @@ pub struct App {
     /// asks rather than on a timer, so a hub nobody opens makes no outbound
     /// request; see `api::versions`.
     pub releases: Mutex<Releases>,
+    /// GitHub sign-in callbacks refused before GitHub named an account, one kind
+    /// throughout: anyone can send those, and a kind of their choosing each time
+    /// would warn each time. A rejection of a real sign-in among them may go to
+    /// debug; the reason still reaches that browser.
+    pub github_callbacks: recurring::Recurring,
 }
 
 #[derive(Default, Clone)]
@@ -115,6 +120,7 @@ impl App {
             themes,
             notes,
             releases: Mutex::default(),
+            github_callbacks: recurring::Recurring::new("checking a GitHub sign-in callback"),
         }
     }
 
