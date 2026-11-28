@@ -763,18 +763,22 @@ mod tests {
                 res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
             assert!(!set.iter().any(|c| c.starts_with(&format!("{COOKIE}="))));
             let reason = format!("{FAILURE_COOKIE}={}", urlencode("登录已过期，请从登录页重新开始"));
-            let failure = set.iter().find(|c| c.starts_with(&reason)).expect("the reason rides in a cookie");
+            let failure = set
+                .iter()
+                .find(|c| c.starts_with(&format!("{reason};")))
+                .expect("the reason rides in a cookie");
             // The sign-in page reads it from script, on the panel's path only.
             assert!(!failure.contains("HttpOnly") && failure.contains("; Path=/admin;"), "{failure}");
         }
     }
 
-    /// From the browser that started it, a callback refused before GitHub names
-    /// an account carries its own reason back, and each refusal joins the one
-    /// recurring failure. An unconfigured hub refuses before any request to
+    /// A callback refused before GitHub names an account carries its own reason
+    /// back, ends the sign-in it belonged to and joins the one recurring
+    /// failure. The `error` cases are refused before the state is checked; the
+    /// others pass that check. An unconfigured hub refuses before any request to
     /// GitHub, so a real code reaches `exchange` without touching the network.
     #[tokio::test]
-    async fn a_callback_from_this_browser_is_turned_back_with_its_own_reason() {
+    async fn a_callback_refused_before_github_names_an_account_carries_its_own_reason() {
         let app = shared();
         let cases = [
             (
@@ -801,8 +805,13 @@ mod tests {
             let set: Vec<_> =
                 res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
             assert!(!set.iter().any(|c| c.starts_with(&format!("{COOKIE}="))), "{reason}");
-            let expected = format!("{FAILURE_COOKIE}={}", urlencode(reason));
+            let expected = format!("{FAILURE_COOKIE}={};", urlencode(reason));
             assert!(set.iter().any(|c| c.starts_with(&expected)), "{reason}: {set:?}");
+            let cleared = format!("{STATE_COOKIE}=;");
+            assert!(
+                set.iter().any(|c| c.starts_with(&cleared) && c.contains("Max-Age=0")),
+                "{reason}: {set:?}"
+            );
             assert_eq!(app.github_callbacks.failures(), n as u64 + 1, "{reason}");
         }
     }
