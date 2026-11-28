@@ -258,7 +258,7 @@ pub async fn github_callback(
         } else {
             "GitHub 拒绝了这次登录，原因见 hub 日志"
         };
-        return sign_in_failed(
+        return unverified(
             &app,
             &headers,
             // Quoted: anyone can send this query string, and a newline in it
@@ -269,12 +269,18 @@ pub async fn github_callback(
     // Reject a callback the browser did not initiate.
     let state = query.state.as_deref().unwrap_or_default();
     if state.is_empty() || cookie_value(&headers, STATE_COOKIE).as_deref() != Some(state) {
-        return sign_in_failed(&app, &headers, anyhow!(Shown("登录已过期，请从登录页重新开始".into())));
+        let e = anyhow!("no state this browser was given");
+        return unverified(&app, &headers, e.context(Shown("登录已过期，请从登录页重新开始".into())));
     }
     let Some(code) = query.code.as_deref().filter(|c| !c.is_empty()) else {
-        return sign_in_failed(&app, &headers, anyhow!(Shown("GitHub 没有返回授权码，请重新登录".into())));
+        let e = anyhow!("no authorization code");
+        return unverified(&app, &headers, e.context(Shown("GitHub 没有返回授权码，请重新登录".into())));
     };
-    let user = match github_login(&app, code).await {
+    let access = match exchange(&app, code).await {
+        Ok(access) => access,
+        Err(e) => return unverified(&app, &headers, e),
+    };
+    let user = match identify(&app, &access).await {
         Ok(user) => user,
         Err(e) => return sign_in_failed(&app, &headers, e),
     };
@@ -282,6 +288,7 @@ pub async fn github_callback(
         Ok(cookie) => cookie,
         Err(e) => return sign_in_failed(&app, &headers, e),
     };
+    app.github_callbacks.succeeded();
     crate::notify::signed_in(&app, &format!("GitHub {user}"), client_ip(&app, &headers, peer.ip()));
     with_cookies(Redirect::to("/admin/nodes"), [clear_state(&app, &headers), session])
 }
@@ -293,6 +300,18 @@ fn sign_in_failed(app: &App, headers: &HeaderMap, e: anyhow::Error) -> Response 
     // A rejected sign-in must leave a server-side record; the browser sees only
     // the redirect.
     warn!("GitHub sign-in rejected: {e:#}");
+    back_to_sign_in(app, headers, &e)
+}
+
+/// [`sign_in_failed`] for a callback refused before GitHub named an account:
+/// anyone can send one, as often as they like, so it is logged through
+/// [`App::github_callbacks`].
+fn unverified(app: &App, headers: &HeaderMap, e: anyhow::Error) -> Response {
+    app.github_callbacks.failed((), &e);
+    back_to_sign_in(app, headers, &e)
+}
+
+fn back_to_sign_in(app: &App, headers: &HeaderMap, e: &anyhow::Error) -> Response {
     let reason = e.downcast_ref::<Shown>().map_or(crate::api::INTERNAL, |shown| shown.0.as_str());
     let cookie = failure_cookie(reason, app.secure_cookies(headers));
     with_cookies(Redirect::to("/admin/nodes"), [clear_state(app, headers), cookie])
@@ -358,9 +377,9 @@ fn github_failed(e: reqwest::Error) -> anyhow::Error {
     anyhow::Error::from(e).context(Shown(shown.into()))
 }
 
-/// Exchanges the code for a token and checks the login against the allow list,
-/// returning the accepted login.
-async fn github_login(app: &App, code: &str) -> Result<String> {
+/// Exchanges the code for an access token. A failure here names no GitHub
+/// account: a made-up code fails the same way.
+async fn exchange(app: &App, code: &str) -> Result<String> {
     let (Some(id), Some(secret)) = (app.db.get("github_client_id"), app.db.get("github_client_secret"))
     else {
         refuse!("没有配置 GitHub 登录");
@@ -393,7 +412,12 @@ async fn github_login(app: &App, code: &str) -> Result<String> {
         return Err(anyhow!(reason)
             .context(Shown("GitHub 没有发放令牌，检查 Client Secret 是否正确后重新登录".into())));
     };
+    Ok(access)
+}
 
+/// Checks the account `access` belongs to against the allow list, returning the
+/// accepted login.
+async fn identify(app: &App, access: &str) -> Result<String> {
     #[derive(Deserialize)]
     struct GithubUser {
         login: String,
