@@ -769,6 +769,44 @@ mod tests {
         }
     }
 
+    /// From the browser that started it, a callback refused before GitHub names
+    /// an account carries its own reason back, and each refusal joins the one
+    /// recurring failure. An unconfigured hub refuses before any request to
+    /// GitHub, so a real code reaches `exchange` without touching the network.
+    #[tokio::test]
+    async fn a_callback_from_this_browser_is_turned_back_with_its_own_reason() {
+        let app = shared();
+        let cases = [
+            (
+                Callback { error: Some("access_denied".into()), ..Default::default() },
+                "在 GitHub 上取消了授权",
+            ),
+            (
+                Callback { error: Some("redirect_uri_mismatch".into()), ..Default::default() },
+                "GitHub 拒绝了这次登录，原因见 hub 日志",
+            ),
+            (Callback { code: None, ..Default::default() }, "GitHub 没有返回授权码，请重新登录"),
+            (
+                Callback { code: Some(String::new()), ..Default::default() },
+                "GitHub 没有返回授权码，请重新登录",
+            ),
+            (Callback { code: Some("code".into()), ..Default::default() }, "没有配置 GitHub 登录"),
+        ];
+        for (n, (query, reason)) in cases.into_iter().enumerate() {
+            let query = Callback { state: Some("abc".into()), ..query };
+            let mut headers = HeaderMap::new();
+            headers.insert(header::COOKIE, format!("{STATE_COOKIE}=abc").parse().unwrap());
+            let res = github_callback(State(app.clone()), peer(), headers, Query(query)).await;
+            assert_eq!(res.headers()[header::LOCATION], "/admin/nodes", "{reason}");
+            let set: Vec<_> =
+                res.headers().get_all(header::SET_COOKIE).iter().map(|c| c.to_str().unwrap()).collect();
+            assert!(!set.iter().any(|c| c.starts_with(&format!("{COOKIE}="))), "{reason}");
+            let expected = format!("{FAILURE_COOKIE}={}", urlencode(reason));
+            assert!(set.iter().any(|c| c.starts_with(&expected)), "{reason}: {set:?}");
+            assert_eq!(app.github_callbacks.failures(), n as u64 + 1, "{reason}");
+        }
+    }
+
     /// The gate must refuse rather than queue: a queue admits the same flood,
     /// and each attempt that lands costs 19 MiB which remains in a thread's
     /// arena for the life of the process.
