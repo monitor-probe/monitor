@@ -69,6 +69,25 @@ export const browserOffset = () => -new Date().getTimezoneOffset() * 60
 /** This browser's IANA zone, or "" where it does not say. */
 export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
 
+/**
+ * The name in `zones`, the hub's list, for the zone the browser calls `zone`. Chrome reports ICU's
+ * names (Asia/Calcutta for Asia/Kolkata), which the hub's tzdata may not hold; the browser's own
+ * reading of each listed name finds the one it means. A zone the list lacks keeps its name, for the
+ * hub to check.
+ */
+export function hubZoneName(zone: string, zones: string[]): string {
+  if (!zone || zones.includes(zone)) return zone
+  const read = (z: string) => {
+    try {
+      return new Intl.DateTimeFormat("en-US", { timeZone: z }).resolvedOptions().timeZone
+    } catch {
+      return undefined
+    }
+  }
+  const meant = read(zone)
+  return (meant && zones.find((z) => read(z) === meant)) || zone
+}
+
 /** The IANA zones the browser knows; an older browser without the list offers none. */
 export function zoneNames(): string[] {
   try {

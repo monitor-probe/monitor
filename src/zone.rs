@@ -7,9 +7,8 @@
 //! Docker image ships and Debian and Ubuntu install by default. Embedding the
 //! database instead measured 1.9 MB of a 6.6 MB binary, against 24 KB for
 //! reading it; and a host's tzdata updates reach the hub at its next start
-//! rather than its next release. The empty name stands for the zone the process
-//! was started in (`TZ`, else `/etc/localtime`): what every hub followed
-//! before the setting existed, and still the default.
+//! rather than its next release. The empty name, the default, stands for the
+//! zone the process was started in (`TZ`, else `/etc/localtime`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;

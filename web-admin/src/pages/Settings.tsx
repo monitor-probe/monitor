@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input"
 
 import { Field, SwitchRow } from "@/components/common"
 import { ZoneInput } from "@/components/suggest"
-import { browserOffset, browserZone, utcOffset } from "@/lib/format"
+import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
 // The hub's limit on each icon, which keeps both under its 64 KiB body limit.
@@ -74,7 +74,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   // The offset dates follow now against this browser's: a hub on UTC by
   // accident starts "today" at the wrong hour without any other sign.
   const hubOffset = Number(s.timezone_offset ?? 0)
-  const here = browserZone()
+  const here = hubZoneName(browserZone(), zonesOf(s))
   const offZone = hubOffset !== browserOffset()
   // Applied on its own, as soon as a file is picked: a picked file is already a
   // decision, and the form's save button below is easy to miss for it.
