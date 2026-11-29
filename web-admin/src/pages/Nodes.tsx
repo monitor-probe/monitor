@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from "react"
-import { ArrowDownAZ, CalendarClock, Copy, Download, Layers, Pencil, Plus, Server, Trash2 } from "lucide-react"
+import { ArrowDownAZ, Copy, Download, Layers, Pencil, Plus, Server, Trash2 } from "lucide-react"
 import { toast } from "sonner"
 
 import { Badge } from "@/components/ui/badge"
@@ -17,7 +17,7 @@ import { uninstallCommand } from "@/lib/commands"
 import { bytes, FOREVER, money, uptime } from "@/lib/format"
 import { useSettings } from "@/lib/settings"
 import { InstallDialog, RegisterDialog, useRegisterWindow } from "@/pages/Install"
-import { BillingForm, CreateNode, GroupDialog, NodeForm } from "@/pages/NodeDialogs"
+import { CreateNode, GroupDialog, NodeForm } from "@/pages/NodeDialogs"
 
 const SOURCES: Record<Source, string> = {
   manual: "手动填写",
@@ -89,7 +89,7 @@ function trafficTone(n: Node, warnAt: number) {
   return n.month_used * 100 >= n.traffic_limit * warnAt ? "text-near" : ""
 }
 
-type RowAction = "install" | "edit" | "billing" | "delete"
+type RowAction = "install" | "edit" | "delete"
 type RowEvents = {
   handle: (id: number) => Pick<React.ComponentProps<"button">, "onPointerDown" | "onKeyDown">
   open: (action: RowAction, id: number) => void
@@ -212,9 +212,6 @@ const NodeRow = memo(
           <Button variant="ghost" size="icon" onClick={() => p.events.open("edit", p.id)} title="编辑节点" aria-label="编辑节点">
             <Pencil />
           </Button>
-          <Button variant="ghost" size="icon" onClick={() => p.events.open("billing", p.id)} title="续费设置" aria-label="续费设置">
-            <CalendarClock />
-          </Button>
           <Button variant="ghost" size="icon" onClick={() => p.events.open("delete", p.id)} title="删除节点" aria-label="删除节点">
             <Trash2 className="text-destructive" />
           </Button>
@@ -233,7 +230,6 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   const expiryDays = Number(settings?.notify_expiry) || 7
   const [creating, setCreating] = useState(false)
   const [editing, setEditing] = useState<Node | null>(null)
-  const [billing, setBilling] = useState<Node | null>(null)
   const [installing, setInstalling] = useState<Node | null>(null)
   const [registering, setRegistering] = useState(false)
   const reg = useRegisterWindow()
@@ -324,7 +320,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
   useLayoutEffect(() => { live.current = { drag, searching, locked, nodes } })
   const [events] = useState<RowEvents>(() => {
     const target = (id: number) => (live.current.searching ? live.current.locked : live.current.drag.handle(id))
-    const open = { install: setInstalling, edit: setEditing, billing: setBilling, delete: setDeleting }
+    const open = { install: setInstalling, edit: setEditing, delete: setDeleting }
     return {
       handle: (id) => ({
         onPointerDown: (e) => target(id).onPointerDown(e),
@@ -505,9 +501,6 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
         />
       )}
       {grouping && <GroupDialog nodes={drag.order} onClose={() => setGrouping(false)} onSaved={followGroup} />}
-      {billing && (
-        <BillingForm node={billing} onClose={() => setBilling(null)} onSaved={refresh} />
-      )}
       {registering && <RegisterDialog site={site} reg={reg} onClose={() => { setRegistering(false); refresh() }} />}
 
       {installing && (

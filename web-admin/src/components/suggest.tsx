@@ -12,12 +12,13 @@ import { zoneNames, zoneOffset } from "@/lib/format"
 // than a <datalist>: Chrome draws that as a tooltip and filters it by the text
 // already in the box, so a grouped node was offered only its own group. The
 // whole list shows on opening, with "" -- what an empty box means -- last;
-// typing narrows it, matching the value or its note. `pickFirst` highlights
+// typing narrows it by the value, and with `searchNotes` by the note as well
+// (a zone's offset; a group's count would match every group). `pickFirst` highlights
 // the first match as one types, so Enter takes a listed value; without it Enter
 // keeps a new name that merely prefixes an existing one.
 type Suggestion = { value: string; note?: string }
 
-export function SuggestInput({ options, empty, label, value, onChange, maxLength, pickFirst, fresh }: {
+export function SuggestInput({ options, empty, label, value, onChange, maxLength, pickFirst, searchNotes, fresh }: {
   options: () => Suggestion[]
   empty: string
   label: string
@@ -25,6 +26,7 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
   onChange: (value: string) => void
   maxLength?: number
   pickFirst?: boolean
+  searchNotes?: boolean
   /** Said under the list when the typed value is not one of the options. */
   fresh?: (typed: string) => string
 }) {
@@ -40,7 +42,7 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
   const all = known ?? []
   const name = value.trim()
   const query = typed ? name.toLowerCase() : ""
-  const matches = all.filter((o) => o.value.toLowerCase().includes(query) || o.note?.toLowerCase().includes(query))
+  const matches = all.filter((o) => o.value.toLowerCase().includes(query) || (searchNotes && o.note?.toLowerCase().includes(query)))
   const items = query ? matches : [...matches, { value: "" }]
   const unknown = typed && name !== "" && !all.some((o) => o.value === name)
   const shown = open && (matches.length > 0 || (unknown && !!fresh))
@@ -173,6 +175,7 @@ export function ZoneInput({ zones, empty, value, onChange }: {
       value={value}
       onChange={onChange}
       pickFirst
+      searchNotes
       fresh={() => "列表里没有这个时区名，保存时由 hub 核对"}
     />
   )
