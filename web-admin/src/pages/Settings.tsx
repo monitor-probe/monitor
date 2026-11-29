@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input"
 import { Field, SwitchRow } from "@/components/common"
 import { ZoneInput } from "@/components/suggest"
 import { browserOffset, browserZone, utcOffset } from "@/lib/format"
-import { useSettings, zonesOf } from "@/lib/settings"
+import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
 // The hub's limit on each icon, which keeps both under its 64 KiB body limit.
 const ICON_BYTES = 20 * 1024
@@ -164,6 +164,11 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
               value={String(s.timezone ?? "")}
               onChange={(v) => set("timezone", v)}
             />
+            {unresolvedOf(s).includes(String(s.timezone ?? "")) && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                {String(s.timezone)} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复
+              </p>
+            )}
             {offZone && (
               <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
                 <span>

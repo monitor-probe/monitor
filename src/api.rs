@@ -1101,6 +1101,26 @@ fn reset_error(time: Option<u32>, zone: Option<&mut String>) -> Option<&'static 
     None
 }
 
+/// Zone names stored in the settings or on nodes that the host's zoneinfo no
+/// longer holds -- tzdata removed, or a zone an update dropped -- each with
+/// what stored it: the hub (`None`) or a node's name. Dates then follow the
+/// fallback without an error, so startup logs them and the panel marks them.
+pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<_> = app
+        .db
+        .get("timezone")
+        .filter(|name| Zone::parse(name).is_none())
+        .map(|name| (name, None))
+        .into_iter()
+        .collect();
+    for node in app.db.nodes().unwrap_or_default() {
+        if Zone::parse(&node.billing_timezone).is_none() {
+            out.push((node.billing_timezone, Some(node.name)));
+        }
+    }
+    out
+}
+
 /// Why a zone name was refused: the host when it has no zoneinfo to look any
 /// name up in, the name otherwise.
 fn zone_refusal(otherwise: &'static str) -> &'static str {
@@ -2469,6 +2489,8 @@ pub async fn settings(
     out.insert("timezone_system".into(), json!(Zone::system_name()));
     out.insert("timezone_offset".into(), json!(app.db.hub_zone().offset(Utc::now()).local_minus_utc()));
     out.insert("timezones".into(), json!(Zone::names()));
+    let unresolved: Vec<String> = unresolved_zones(&app).into_iter().map(|(zone, _)| zone).collect();
+    out.insert("timezones_unresolved".into(), json!(unresolved));
     crate::notify::settings(&app, &mut out);
     Json(Value::Object(out))
 }
@@ -2514,7 +2536,10 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         "origin_cdn_only" if !matches!(value, "" | "on" | "off") => {
             Some("源站只允许 CDN 访问：取值是 on 或 off".into())
         }
-        "timezone" if Zone::parse(value).is_none() => {
+        // An unchanged value passes: the whole settings card is saved at once,
+        // and a stored zone the host has since lost would otherwise refuse every
+        // other field with it.
+        "timezone" if Zone::parse(value).is_none() && app.db.get("timezone").as_deref() != Some(value) => {
             Some(zone_refusal("时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随系统").into())
         }
         k if k.starts_with("notify_") => crate::notify::setting_error(k, value),
@@ -4344,6 +4369,24 @@ mod tests {
         assert_eq!(app.db.hub_zone().offset(Utc::now()).local_minus_utc(), 5 * 3_600 + 45 * 60);
         assert_eq!(save(json!({"timezone": ""})).await.status(), StatusCode::OK);
         assert_eq!(app.db.hub_zone(), Zone::System);
+
+        // A zone stored earlier that the host no longer has: reported, and an
+        // unchanged copy of it does not hold back the rest of the card.
+        app.db.set("timezone", "Nowhere/Gone").unwrap();
+        let id = app.db.create_node(&Node { name: "n".into(), ..Default::default() }, "lost-zone").unwrap();
+        app.db.execute_for_test(&format!("UPDATE node SET billing_timezone='Atlantis/Lost' WHERE id={id}"));
+        assert_eq!(
+            unresolved_zones(&app),
+            [("Nowhere/Gone".to_owned(), None), ("Atlantis/Lost".to_owned(), Some("n".to_owned()))]
+        );
+        let saved = save(json!({"site_name": "改名", "timezone": "Nowhere/Gone"})).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(app.db.get("site_name").as_deref(), Some("改名"));
+        assert_eq!(
+            save(json!({"timezone": "Nowhere/Else"})).await.status(),
+            StatusCode::BAD_REQUEST,
+            "a new one is checked"
+        );
     }
 
     /// A step of seconds back keeps a window open; a deadline hours ahead, left

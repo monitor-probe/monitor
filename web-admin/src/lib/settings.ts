@@ -8,6 +8,10 @@ export type Settings = Record<string, string | boolean | number | string[]>
 /** The zones the hub's tzdata lists, which its time-zone boxes offer. */
 export const zonesOf = (s: Settings | null): string[] => (Array.isArray(s?.timezones) ? s.timezones : [])
 
+/** Zones stored in the settings or on nodes that the hub's host no longer resolves. */
+export const unresolvedOf = (s: Settings | null): string[] =>
+  Array.isArray(s?.timezones_unresolved) ? s.timezones_unresolved : []
+
 // Three pages write settings, and each loads only what it displays. `quiet` is
 // for a reader with defaults to fall back on; on a page that writes them, a
 // failed load leaves the form empty, so it is said.

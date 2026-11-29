@@ -12,7 +12,7 @@ import { nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
 import { api, changes, GIB, type Node, trafficCorrection } from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
-import { useSettings, zonesOf } from "@/lib/settings"
+import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
 // Counters the panel can correct after migration or an accounting error.
 const TRAFFIC_FIELDS = [
@@ -166,10 +166,10 @@ export function CreateNode({ onClose, onSaved }: {
 // and the zones the hub can resolve.
 function useHubZone() {
   const { s } = useSettings(true)
-  if (!s) return { label: "加载中", zones: [] }
+  if (!s) return { label: "加载中", zones: [], unresolved: [] }
   const name = String(s.timezone || s.timezone_system || "")
   const offset = utcOffset(Number(s.timezone_offset ?? 0))
-  return { label: name ? `${name}，${offset}` : offset, zones: zonesOf(s) }
+  return { label: name ? `${name}，${offset}` : offset, zones: zonesOf(s), unresolved: unresolvedOf(s) }
 }
 
 export function NodeForm({ node, nodes, onClose, onSaved }: {
@@ -184,6 +184,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
   const [resetDay, setResetDay] = useState(String(node.traffic_reset_day))
   const [resetTime, setResetTime] = useState(clockTime(node.traffic_reset_time ?? 0))
   const hubZone = useHubZone()
+  // The saved zone, still in the box, that the hub's host no longer resolves.
+  const lostZone = !!form.billing_timezone && form.billing_timezone === node.billing_timezone
+    && hubZone.unresolved.includes(form.billing_timezone)
   const [saving, setSaving] = useState(false)
   const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
   const [traffic, setTraffic] = useState(() =>
@@ -307,13 +310,22 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                 <Field label="重置时刻" hint="商家时区的时刻，精确到秒">
                   <Input type="time" step={1} value={resetTime} onChange={(e) => setResetTime(e.target.value)} />
                 </Field>
-                <Field label="商家时区" hint="流量重置与到期日都按它算" className="col-span-full sm:col-span-2">
+                <Field
+                  label="商家时区"
+                  hint={lostZone ? undefined : "流量重置与到期日都按它算"}
+                  className="col-span-full sm:col-span-2"
+                >
                   <ZoneInput
                     zones={hubZone.zones}
                     empty={`跟随 hub（${hubZone.label}）`}
                     value={form.billing_timezone ?? ""}
                     onChange={(v) => set("billing_timezone", v)}
                   />
+                  {lostZone && (
+                    <p className="text-xs text-amber-600 dark:text-amber-400">
+                      hub 所在机器上找不到这个时区，现跟随 hub；装上 tzdata 即恢复
+                    </p>
+                  )}
                 </Field>
               </div>
               <details className="rounded-lg border bg-muted/30 px-3 py-2.5">

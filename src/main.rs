@@ -660,7 +660,16 @@ async fn run() -> Result<()> {
     info!("listening on {} ({url})", listener.local_addr()?);
     // A hub on UTC by accident -- a container without TZ, a VPS as delivered --
     // starts "today" at the wrong hour without any other sign.
-    info!("dates follow {}", app.db.hub_zone().describe());
+    let hub_zone = app.db.hub_zone().describe();
+    info!("dates follow {hub_zone}");
+    for (zone, owner) in api::unresolved_zones(&app) {
+        match owner {
+            None => warn!("time zone {zone} is set but not in the host's zoneinfo; dates follow {hub_zone} until tzdata provides it"),
+            Some(node) => warn!(
+                "node {node}: billing zone {zone} is not in the host's zoneinfo; it follows the hub's until tzdata provides it"
+            ),
+        }
+    }
     serve(listener, router(app)).await;
     // The readings held back from the traffic rows. Unbooked, they cost nothing
     // to a node that reports again under the same boot, but a node rebooting
