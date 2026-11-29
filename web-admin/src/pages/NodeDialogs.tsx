@@ -288,13 +288,14 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
             </section>
             <section className="space-y-3 border-t pt-5">
               <h3 className="text-sm font-medium">流量</h3>
-              {/* On a phone the two short numbers share a row, the mode takes
-                  the next; dense packing restores the order from sm up. */}
-              <div className="grid grid-flow-row-dense grid-cols-2 gap-4 sm:grid-cols-3">
+              {/* Allowance and mode share a row; the reset (day and time) and the
+                  zone it is read in share the next, each taking a row of its own
+                  on a phone, where the time with its seconds needs the width. */}
+              <div className="grid grid-cols-2 gap-4">
                 <Field label="每月额度 (GB)" hint="留空或 0 不限">
                   <Input type="number" value={limitGib} onChange={(e) => setLimitGib(e.target.value)} placeholder="1024" />
                 </Field>
-                <Field label="计算方式" className="col-span-2 sm:col-span-1">
+                <Field label="计算方式">
                   <Select value={form.traffic_mode} onValueChange={(v) => set("traffic_mode", v)}>
                     <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
                     <SelectContent position="popper">
@@ -304,20 +305,36 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label="每月重置日" hint="1–31，改后本月重算，总量不变">
-                  <Input type="number" min={1} max={31} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
-                </Field>
-                <Field label="重置时刻" hint="商家时区的时刻，精确到秒">
-                  <Input type="time" step={1} value={resetTime} onChange={(e) => setResetTime(e.target.value)} />
+                <Field label="每月重置" hint="按商家时区，精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      type="number"
+                      min={1}
+                      max={31}
+                      aria-label="重置日"
+                      className="w-16 shrink-0"
+                      value={resetDay}
+                      onChange={(e) => setResetDay(e.target.value)}
+                    />
+                    <span className="shrink-0 text-sm text-muted-foreground">号</span>
+                    <Input
+                      type="time"
+                      step={1}
+                      aria-label="重置时刻"
+                      className="min-w-0 flex-1"
+                      value={resetTime}
+                      onChange={(e) => setResetTime(e.target.value)}
+                    />
+                  </div>
                 </Field>
                 <Field
                   label="商家时区"
-                  hint={lostZone ? undefined : "流量重置与到期日都按它算"}
-                  className="col-span-full sm:col-span-2"
+                  hint={lostZone ? undefined : `hub 现为 ${hubZone.label}`}
+                  className="col-span-2 sm:col-span-1"
                 >
                   <ZoneInput
                     zones={hubZone.zones}
-                    empty={`跟随 hub（${hubZone.label}）`}
+                    empty="跟随 hub"
                     value={form.billing_timezone ?? ""}
                     onChange={(v) => set("billing_timezone", v)}
                   />
