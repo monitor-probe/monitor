@@ -4032,7 +4032,7 @@ mod tests {
         assert_eq!(period("2026-02-28 16:30:17", 31, time), "2026-02-28");
         assert_eq!(next_reset(utc("2026-01-20 00:00:00"), 15, time, &la), utc("2026-02-15 16:30:17"));
         assert_eq!(next_reset(utc("2026-12-20 00:00:00"), 15, time, &la), utc("2027-01-15 16:30:17"));
-        // Unset, the reset is midnight in the hub's zone, as before either existed.
+        // Unset, the reset is midnight in the hub's zone.
         let hub = Zone::parse("Asia/Shanghai").unwrap();
         assert_eq!(
             period_start(billing_date(utc("2026-03-31 15:59:59"), 0, &hub), 1).to_string(),

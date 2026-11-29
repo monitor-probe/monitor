@@ -33,7 +33,9 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
   const [typed, setTyped] = useState(false)
   const [active, setActive] = useState(0)
   const input = useRef<HTMLInputElement>(null)
-  // Built when the list first opens: the zones' offsets take a formatter each.
+  // Built as the list opens, afresh each time: the zones' offsets take a
+  // formatter each, and the options can change while the box is on screen, as
+  // the hub's zones arriving after the dialog opened.
   const [known, setKnown] = useState<Suggestion[] | null>(null)
   const all = known ?? []
   const name = value.trim()
@@ -54,10 +56,14 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
     setActive(Math.max(0, [...list.map((o) => o.value), ""].indexOf(name)))
     setOpen(true)
   }
+  const close = () => {
+    setOpen(false)
+    setKnown(null)
+  }
   const pick = (picked: string) => {
     onChange(picked)
     setTyped(false)
-    setOpen(false)
+    close()
   }
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -69,12 +75,12 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
     } else if (e.key === "Enter" && shown) {
       e.preventDefault()
       if (items[active] !== undefined) pick(items[active].value)
-      else setOpen(false)
+      else close()
     }
   }
 
   return (
-    <Popover open={shown} onOpenChange={setOpen}>
+    <Popover open={shown} onOpenChange={(o) => (o ? setOpen(true) : close())}>
       <PopoverAnchor asChild>
         <div className="relative">
           <Input
@@ -107,7 +113,7 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
             className="absolute inset-y-0 right-0 flex w-9 items-center justify-center text-muted-foreground"
             onMouseDown={(e) => {
               e.preventDefault()
-              if (shown) return setOpen(false)
+              if (shown) return close()
               input.current?.focus()
               show()
             }}

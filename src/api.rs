@@ -472,9 +472,12 @@ fn with_visible_nodes<T>(
 ) -> Result<T, anyhow::Error> {
     let nodes = app.db.nodes()?;
     let traffic = app.db.all_traffic();
+    // Read before the agents' lock, as the two above are: a read of the
+    // database can wait on a batch commit.
+    let hub = app.db.hub_zone();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
-    let (now, hub) = (Utc::now(), app.db.hub_zone());
+    let now = Utc::now();
     let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
@@ -1125,7 +1128,7 @@ pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
 /// name up in, the name otherwise.
 fn zone_refusal(otherwise: &'static str) -> &'static str {
     if Zone::missing_database() {
-        "这台机器没有时区数据（/usr/share/zoneinfo），先装 tzdata 再设时区"
+        "这台机器没有时区数据，先装 tzdata 再设时区"
     } else {
         otherwise
     }
