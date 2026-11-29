@@ -192,6 +192,18 @@ const NODE_TABS: { key: NodeTab; label: string }[] = [
   { key: "traffic", label: "流量" },
   { key: "billing", label: "计费" },
 ]
+// The page each field is set on; the rest are on 基本.
+const PAGE_OF: Partial<Record<keyof Node, NodeTab>> = {
+  traffic_mode: "traffic",
+  traffic_limit: "traffic",
+  traffic_reset_day: "traffic",
+  traffic_reset_time: "traffic",
+  billing_timezone: "traffic",
+  price: "billing",
+  currency: "billing",
+  billing_cycle: "billing",
+  expires_at: "billing",
+}
 
 // One dialog for everything set on a node, in three pages. Switching pages
 // keeps what was typed, and one save sends every page's changes.
@@ -269,14 +281,19 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
       return refuse("traffic", "流量必须是有效的非负数，且不能超出精确计数范围")
     }
+    // The pages holding what the request in flight sends.
+    let sent: NodeTab[] = []
     setSaving(true)
     try {
       // The correction belongs to the new reset period, so its day is saved
       // first.
       if (Object.keys(patch).length) {
+        const keys = Object.keys(patch) as (keyof Node)[]
+        sent = NODE_TABS.map((t) => t.key).filter((page) => keys.some((k) => (PAGE_OF[k] ?? "basic") === page))
         await api(`/nodes/${node.id}`, { method: "PUT", body: JSON.stringify(patch) })
       }
       if (Object.keys(correction).length) {
+        sent = ["traffic"]
         await api(`/nodes/${node.id}/traffic`, {
           method: "PUT",
           body: JSON.stringify(correction),
@@ -286,6 +303,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       onClose()
       onSaved(patch.group)
     } catch (e) {
+      // The hub names the field it refused but not the page: shown from a page
+      // holding none of what was sent, the first page that does is brought up.
+      if (sent.length && !sent.includes(tab)) setTab(sent[0])
       toast.error((e as Error).message)
     } finally {
       setSaving(false)
