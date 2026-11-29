@@ -345,7 +345,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
             default step of 1, and cannot point at a field on another page or
             folded inside 流量校正, so the save button would do nothing. */}
         <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={(e) => { e.preventDefault(); save() }}>
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {/* The scrollbar's width stays reserved: a page growing past the
+              fold, as 流量校正 unfolds or a longer page is picked, would
+              otherwise narrow every field by it. */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
             {tab === "basic" && (
               <div className="space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
