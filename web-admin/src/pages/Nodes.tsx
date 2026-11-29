@@ -453,9 +453,9 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   online={n.online}
                   isPublic={n.public}
                   silentFor={!n.online && n.last_seen_ago !== null && n.last_seen_ago >= 60 ? uptime(n.last_seen_ago) : ""}
-                  used={bytes(n.month_used)}
+                  used={bytes(n.month_used, undefined, n.traffic_base)}
                   tone={trafficTone(n, warnAt)}
-                  limit={n.traffic_limit > 0 ? bytes(n.traffic_limit) : FOREVER}
+                  limit={n.traffic_limit > 0 ? bytes(n.traffic_limit, undefined, n.traffic_base) : FOREVER}
                   price={n.price > 0 ? money(n.price, n.currency) : "免费"}
                   expires={n.expires_at || FOREVER}
                   rowClass={row.className}

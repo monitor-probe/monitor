@@ -277,6 +277,7 @@ struct NodeView<'a> {
     swap_total: i64,
     total_rx: i64,
     total_tx: i64,
+    traffic_base: u32,
     traffic_limit: i64,
     traffic_mode: &'a str,
     traffic_reset_day: u32,
@@ -453,6 +454,10 @@ fn node_view<'a>(
         swap_total: live("swap_total", node.swap_total),
         total_rx: traffic.total_rx,
         total_tx: traffic.total_tx,
+        // How the provider counts a GB, which this node's traffic is written
+        // out in so the figures match its dashboard. Public: it describes the
+        // provider's arithmetic, not the machine.
+        traffic_base: node.traffic_base,
         traffic_limit: node.traffic_limit,
         traffic_mode: &node.traffic_mode,
         traffic_reset_day: node.traffic_reset_day,
@@ -1009,6 +1014,10 @@ fn node_limits(reset_day: Option<u32>, price: Option<f64>, limit: Option<i64>) -
     None
 }
 
+fn base_error(base: Option<u32>) -> Option<&'static str> {
+    base.filter(|b| ![1000, 1024].contains(b)).map(|_| "流量计量只能是 1000 或 1024")
+}
+
 /// A theme shows the group as a tab label or a section title, so it is held to a
 /// length that fits one line on a 390 px phone.
 const MAX_GROUP: usize = 13;
@@ -1084,6 +1093,7 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         }
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
+        .or_else(|| base_error(node.traffic_base))
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
         .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| pins(node))
@@ -1197,6 +1207,7 @@ pub async fn create_node(
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
+        .or_else(|| base_error(Some(node.traffic_base)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
         .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
@@ -3755,6 +3766,8 @@ mod tests {
             json!({"name": "x", "traffic_reset_time": 86_400}),
             json!({"name": "x", "billing_timezone": "UTC+8"}),
             json!({"name": "x", "billing_timezone": "../zoneinfo/UTC"}),
+            json!({"name": "x", "traffic_base": 1023}),
+            json!({"name": "x", "traffic_base": 0}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -3790,6 +3803,15 @@ mod tests {
             Ok(Json(serde_json::from_value(longest).unwrap())),
         );
         assert_eq!(updated.await.status(), StatusCode::OK, "and on update");
+        let decimal = json!({"traffic_base": 1000});
+        let updated = update_node(
+            Admin,
+            axum::extract::State(app.clone()),
+            Path(id),
+            Ok(Json(serde_json::from_value(decimal).unwrap())),
+        );
+        assert_eq!(updated.await.status(), StatusCode::OK);
+        assert_eq!(app.db.node(id).unwrap().unwrap().traffic_base, 1000);
     }
 
     /// A length with a name is stored under it, so a theme built for hub 1.3.0
@@ -3960,6 +3982,7 @@ mod tests {
             "swap_total",
             "total_rx",
             "total_tx",
+            "traffic_base",
             "traffic_limit",
             "traffic_mode",
             "traffic_reset_day",

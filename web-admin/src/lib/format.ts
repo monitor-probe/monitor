@@ -1,18 +1,19 @@
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"]
 
-const unitOf = (n: number) => Math.min(Math.floor(Math.log(n) / Math.log(1024)), UNITS.length - 1)
+const unitOf = (n: number, base: number) => Math.min(Math.floor(Math.log(n) / Math.log(base)), UNITS.length - 1)
 
 /**
  * 1024-based, as VPS dashboards and `df` report bytes, but labelled MB/GB the way
- * `df -h` and hosting plans write them. Three significant digits by default. Kept
- * in step with the theme's copy of this file.
+ * `df -h` and hosting plans write them. Three significant digits by default.
+ * `base` 1000 writes a node's traffic the way a provider counting in thousands
+ * does (its `traffic_base`). Kept in step with the theme's copy of this file.
  */
-export function bytes(n: number, digits?: number): string {
+export function bytes(n: number, digits?: number, base = 1024): string {
   // `< 1` rather than `< 0`: a fraction of a byte puts `unitOf` at -1 and prints
   // "512 undefined".
   if (!n || n < 1) return "0 B"
-  const i = unitOf(n)
-  const v = n / 1024 ** i
+  const i = unitOf(n, base)
+  const v = n / base ** i
   return `${v.toFixed(i === 0 ? 0 : (digits ?? (v >= 100 ? 0 : v >= 10 ? 1 : 2)))} ${UNITS[i]}`
 }
 
