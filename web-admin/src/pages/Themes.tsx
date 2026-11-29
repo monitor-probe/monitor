@@ -159,7 +159,9 @@ function ThemeSettings({ theme, saved, onClose }: {
                 ))}
               </nav>
             )}
-            <div className={`min-h-0 flex-1 ${large ? "overflow-y-auto pr-1" : ""}`}>
+            {/* The scrollbar's width stays reserved, as a page of fields
+                taller than the dialog is picked or left. */}
+            <div className={`min-h-0 flex-1 ${large ? "overflow-y-auto pr-1 [scrollbar-gutter:stable]" : ""}`}>
               <div className={`grid items-start gap-4 ${large ? "sm:grid-cols-2" : ""}`}>
                 {paged
                   ? sections[current].fields.map(input)
