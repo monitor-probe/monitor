@@ -260,7 +260,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -439,7 +439,10 @@ fn migrate_to_13(conn: &Connection) -> Result<()> {
 
 fn migrate_to_14(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "traffic_reset_time INTEGER NOT NULL DEFAULT 0")?;
-    add_column(conn, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")
+}
+
+fn migrate_to_15(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
 }
 
@@ -497,6 +500,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 14 {
         migrate_to_14(&tx)?;
+    }
+    if from < 15 {
+        migrate_to_15(&tx)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
