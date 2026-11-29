@@ -259,9 +259,10 @@ mod tests {
     }
 
     /// Los Angeles skips 02:00-03:00 on 2026-03-08 and repeats 01:00-02:00 on
-    /// 2026-11-01. Sydney, east of UTC, repeats 02:00-03:00 on 2026-04-05, its
-    /// change falling at 16:00 UTC the day before: a wall time hours ahead of it
-    /// takes the offset in force a day earlier, before the change.
+    /// 2026-11-01. Sydney, east of UTC, repeats 02:00-03:00 on 2026-04-05 and
+    /// skips it on 2026-10-04. The April change falls at 16:00 UTC the day
+    /// before, so that midnight, read as UTC, lies past it and resolves only
+    /// with the offset sampled a day earlier.
     #[test]
     fn a_wall_time_resolves_across_daylight_saving() {
         let la = Zone::parse("America/Los_Angeles").unwrap();
