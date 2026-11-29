@@ -305,7 +305,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     </SelectContent>
                   </Select>
                 </Field>
-                <Field label="每月重置" hint="按商家时区，精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
+                <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
                   <div className="flex items-center gap-2">
                     <Input
                       type="number"
