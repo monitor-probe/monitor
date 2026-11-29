@@ -19,7 +19,7 @@ assert.equal(clockSeconds(""), 0)
 assert.equal(utcOffset(5 * 3600 + 45 * 60), "UTC+05:45")
 assert.equal(utcOffset(-(3 * 3600 + 30 * 60)), "UTC-03:30")
 assert.equal(utcOffset(0), "UTC+00:00")
-// The list beside a zone box, read again from the kept formatter.
+// Twice: the second pass reads the kept formatters, and the kept null for a name the browser does not know.
 for (let i = 0; i < 2; i++) {
   assert.equal(zoneOffset("Asia/Kathmandu"), "UTC+05:45")
   assert.equal(zoneOffset("UTC"), "UTC+00:00")
