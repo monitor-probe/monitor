@@ -97,17 +97,29 @@ export function zoneNames(): string[] {
   }
 }
 
+// One formatter per zone, kept, and null for a name the browser does not know:
+// building one is most of the cost, about 0.1 ms each, so building them afresh
+// would take 26-44 ms per opening for 418 zones against 3 ms reusing them
+// (node, 2026-11-29). Each call still reads the offset at that moment.
+const OFFSET_FORMATS = new Map<string, Intl.DateTimeFormat | null>()
+
 /** A zone's offset now, as `utcOffset` writes it; undefined for a name the browser does not know. */
 export function zoneOffset(zone: string): string | undefined {
-  try {
-    const name = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
-      .formatToParts(new Date())
-      .find((p) => p.type === "timeZoneName")?.value
-    // "GMT+08:00", or a bare "GMT" at zero.
-    return name?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
-  } catch {
-    return undefined
+  let format = OFFSET_FORMATS.get(zone)
+  if (format === undefined) {
+    try {
+      format = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
+    } catch {
+      format = null
+    }
+    OFFSET_FORMATS.set(zone, format)
   }
+  if (!format) return undefined
+  const name = format
+    .formatToParts(new Date())
+    .find((p) => p.type === "timeZoneName")?.value
+  // "GMT+08:00", or a bare "GMT" at zero.
+  return name?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
 }
 
 /** Seconds from midnight as HH:MM:SS, and back; an empty or malformed box is midnight. */
