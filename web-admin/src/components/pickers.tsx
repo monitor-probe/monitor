@@ -101,9 +101,11 @@ function Picker<T extends { id: number }>({ visible, chosen, onPick, disabled = 
       <div
         ref={(el) => { if (el && !listHeight) setListHeight(el.offsetHeight) }}
         // Capped like the height itself, which a min-height would otherwise
-        // override once the viewport shrinks.
+        // override once the viewport shrinks. The scrollbar's width stays
+        // reserved, so a search that ends the scrolling does not widen the
+        // columns under the cursor.
         style={{ minHeight: listHeight ? `min(${listHeight}px, 16rem, 40dvh)` : undefined }}
-        className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 ${listClass}`}
+        className={`grid max-h-[min(16rem,40dvh)] content-start gap-0.5 overflow-y-auto p-1.5 [scrollbar-gutter:stable] ${listClass}`}
       >
         {visible.map((item) => (
           <label key={item.id} title={title(item)} className="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-muted">

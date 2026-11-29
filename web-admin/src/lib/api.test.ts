@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
-import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
-import { addMonths, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
+import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, gbOf, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
+import { addMonths, bytes, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -75,11 +75,17 @@ assert.equal(behind("1.2.0", ""), false)
 // An emptied traffic field means the counter is not to be corrected. Sent as 0
 // it would clear a lifetime total, which must never decrease.
 const shown = { total_rx: "1.5", total_tx: "2", month_rx: "0.25", month_tx: "1" }
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "" }), {})
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "   " }), {})
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "0" }), { total_rx: 0 })
-assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }), { total_tx: 3 * GIB })
-assert.deepEqual(trafficCorrection(shown, shown), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "" }, GIB), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "   " }, GIB), {})
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_rx: "0" }, GIB), { total_rx: 0 })
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }, GIB), { total_tx: 3 * GIB })
+assert.deepEqual(trafficCorrection(shown, shown, GIB), {})
+// A provider counting in thousands: its GB is 10⁹ bytes, and so is what it shows.
+assert.equal(gbOf(1000), 1e9)
+assert.equal(gbOf(1024), GIB)
+assert.deepEqual(trafficCorrection(shown, { ...shown, total_tx: "3" }, gbOf(1000)), { total_tx: 3e9 })
+assert.equal(bytes(1e12, undefined, 1000), "1.00 TB")
+assert.equal(bytes(1e12), "931 GB")
 // A long IPv6 keeps two groups each side; short ones and IPv4 are left whole,
 // and a :: in what is kept survives.
 assert.equal(shortAddress("2605:52c0:1:ca9:be24:11ff:fe84:2c48"), "2605:52c0…fe84:2c48")

@@ -733,8 +733,8 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
         let share = used as i128 * 100 / node.traffic_limit as i128;
         let detail = format!(
             "已用 {share}%，{} / {}（{mode}），本期自 {} 起",
-            gib(used),
-            gib(node.traffic_limit),
+            gb(used, node.traffic_base),
+            gb(node.traffic_limit, node.traffic_base),
             t.month_start
         );
         metered.push((node.name.as_str(), detail));
@@ -775,9 +775,9 @@ fn clock(ts: i64, zone: Zone) -> String {
         .unwrap_or_default()
 }
 
-/// GiB, labelled GB as in the panel.
-fn gib(bytes: i64) -> String {
-    format!("{:.2} GB", bytes as f64 / (1u64 << 30) as f64)
+/// GB in the node's provider's count, 1024³ or 10⁹ bytes, as the panel shows it.
+fn gb(bytes: i64, base: u32) -> String {
+    format!("{:.2} GB", bytes as f64 / f64::from(base).powi(3))
 }
 
 #[cfg(test)]
@@ -1181,6 +1181,12 @@ mod tests {
         app.agents.write().unwrap().remove(&new);
         assert!(at(t + 630).is_empty());
         assert_eq!(at(t + 810), ["offline"], "the ordinary grace period");
+    }
+
+    #[test]
+    fn traffic_is_written_in_the_providers_gb() {
+        assert_eq!(gb(3 << 30, 1024), "3.00 GB");
+        assert_eq!(gb(1_500_000_000, 1000), "1.50 GB");
     }
 
     #[test]

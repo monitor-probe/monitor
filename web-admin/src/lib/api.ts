@@ -50,6 +50,8 @@ export type Node = {
   /** Days left on the node's billing calendar; negative once past. */
   expires_in: number | null
   traffic_limit: number
+  /** How the provider counts a GB, 1000 or 1024: the allowance is entered and this node's traffic shown in it. */
+  traffic_base: number
   traffic_mode: string
   traffic_reset_day: number
   /** Panel only. Seconds from midnight on the reset day, in `billing_timezone`. */
@@ -264,9 +266,12 @@ export function configOverrides(
 
 export const GIB = 1024 ** 3
 
+/** Bytes in one of the node's GB: 10⁹ for a provider counting in thousands, else 1024³. */
+export const gbOf = (base: number) => (base === 1000 ? 1000 : 1024) ** 3
+
 /**
- * The traffic fields as a `TrafficPatch`: GB entered by hand, bytes on the wire,
- * and only the counters actually given a value.
+ * The traffic fields as a `TrafficPatch`: GB of `gb` bytes entered by hand, bytes
+ * on the wire, and only the counters actually given a value.
  *
  * An emptied field means the counter is left unchanged rather than set to zero.
  * The patch is entirely `Option` and `set_traffic` COALESCEs, so omitting the key
@@ -277,11 +282,12 @@ export const GIB = 1024 ** 3
 export function trafficCorrection(
   pristine: Record<string, string>,
   typed: Record<string, string>,
+  gb: number,
 ): Record<string, number> {
   return Object.fromEntries(
     Object.entries(changes(pristine, typed))
       .filter(([, value]) => String(value).trim() !== "")
-      .map(([key, value]) => [key, Math.round(Number(value) * GIB)]),
+      .map(([key, value]) => [key, Math.round(Number(value) * gb)]),
   )
 }
 

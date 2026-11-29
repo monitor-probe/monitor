@@ -10,7 +10,7 @@ import { Switch } from "@/components/ui/switch"
 import { Field, OptionRow, Segments } from "@/components/common"
 import { nameText, NodePicker } from "@/components/pickers"
 import { SuggestInput, ZoneInput } from "@/components/suggest"
-import { api, changes, GIB, type Node, trafficCorrection } from "@/lib/api"
+import { api, changes, gbOf, type Node, trafficCorrection } from "@/lib/api"
 import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
 import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
@@ -196,6 +196,7 @@ const NODE_TABS: { key: NodeTab; label: string }[] = [
 const PAGE_OF: Partial<Record<keyof Node, NodeTab>> = {
   traffic_mode: "traffic",
   traffic_limit: "traffic",
+  traffic_base: "traffic",
   traffic_reset_day: "traffic",
   traffic_reset_time: "traffic",
   billing_timezone: "traffic",
@@ -215,7 +216,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
 }) {
   const [tab, setTab] = useState<NodeTab>("basic")
   const [form, setForm] = useState(node)
-  const [limitGib, setLimitGib] = useState(String(node.traffic_limit / GIB || ""))
+  // The GB everything on the traffic page is entered in, the provider's.
+  const gb = gbOf(form.traffic_base)
+  const [limitGb, setLimitGb] = useState(String(node.traffic_limit / gbOf(node.traffic_base) || ""))
   // Text, as the limit is: a number state turns an emptied box into 0.
   const [resetDay, setResetDay] = useState(String(node.traffic_reset_day))
   const [resetTime, setResetTime] = useState(clockTime(node.traffic_reset_time ?? 0))
@@ -234,13 +237,22 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
   const length = Number(count) * (unit === "years" ? 12 : 1)
   const renewable = unit !== "once" && Number.isInteger(length) && length > 0 && !!form.expires_at
   const [saving, setSaving] = useState(false)
-  const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
-  const [traffic, setTraffic] = useState(() =>
-    Object.fromEntries(TRAFFIC_FIELDS.map(([k]) => [k, gib(node[k])])) as Record<string, string>,
-  )
+  const counters = (base: number) =>
+    Object.fromEntries(TRAFFIC_FIELDS.map(([k]) => [k, String(Number((node[k] / gbOf(base)).toFixed(3)))])) as Record<string, string>
+  const [traffic, setTraffic] = useState(() => counters(node.traffic_base))
   // Compared as entered rather than as bytes: rounding to GB would read as an
   // edit and zero a node that has transferred a few MB.
   const pristine = useRef(traffic)
+  // The allowance as typed now counts in the new GB, which is what changing it
+  // is for; a counter left as shown is shown again in it, so the switch alone
+  // corrects nothing.
+  const pickBase = (base: number) => {
+    const before = pristine.current
+    const after = counters(base)
+    pristine.current = after
+    setTraffic((t) => Object.fromEntries(TRAFFIC_FIELDS.map(([k]) => [k, t[k] === before[k] ? after[k] : t[k]])))
+    set("traffic_base", base)
+  }
   const set = <K extends keyof Node>(k: K, v: Node[K]) => setForm((f) => ({ ...f, [k]: v }))
   // What each address box falls back to when left empty.
   const automatic = (v6: boolean) => (v6 ? node.ipv6_auto : node.ipv4_auto) || "无"
@@ -264,7 +276,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       public_remark: (form.public_remark ?? "").trim(),
       group: (form.group ?? "").trim(),
       traffic_mode: form.traffic_mode,
-      traffic_limit: Math.round(Number(limitGib) * GIB),
+      traffic_limit: Math.round(Number(limitGb) * gb),
+      traffic_base: form.traffic_base,
       traffic_reset_day: resetOn,
       traffic_reset_time: clockSeconds(resetTime),
       billing_timezone: (form.billing_timezone ?? "").trim(),
@@ -277,7 +290,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       ipv6_pin: (form.ipv6_pin ?? "").trim(),
       country_pin: (form.country_pin ?? "").trim().toUpperCase(),
     })
-    const correction = trafficCorrection(pristine.current, traffic)
+    const correction = trafficCorrection(pristine.current, traffic, gb)
     if ([patch.traffic_limit, ...Object.values(correction)].some((v) => v !== undefined && (!Number.isSafeInteger(v) || v < 0))) {
       return refuse("traffic", "流量必须是有效的非负数，且不能超出精确计数范围")
     }
@@ -332,7 +345,10 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
             default step of 1, and cannot point at a field on another page or
             folded inside 流量校正, so the save button would do nothing. */}
         <form noValidate className="flex min-h-0 flex-1 flex-col" onSubmit={(e) => { e.preventDefault(); save() }}>
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          {/* The scrollbar's width stays reserved: a page growing past the
+              fold, as 流量校正 unfolds or a longer page is picked, would
+              otherwise narrow every field by it. */}
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5 [scrollbar-gutter:stable]">
             {tab === "basic" && (
               <div className="space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
@@ -407,7 +423,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                     phone, where the time with its seconds needs the width. */}
                 <div className="grid grid-cols-2 gap-4">
                   <Field label="每月额度 (GB)">
-                    <Input type="number" value={limitGib} onChange={(e) => setLimitGib(e.target.value)} placeholder="不限" />
+                    <Input type="number" value={limitGb} onChange={(e) => setLimitGb(e.target.value)} placeholder="不限" />
                   </Field>
                   <Field label="计算方式">
                     <Select value={form.traffic_mode} onValueChange={(v) => set("traffic_mode", v)}>
@@ -418,6 +434,17 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                         ))}
                       </SelectContent>
                     </Select>
+                  </Field>
+                  <Field label="商家计量" hint="照商家后台的算法选，本页的 GB 与这台节点的流量显示都按它换算" className="col-span-2">
+                    <Segments
+                      label="商家计量"
+                      options={[
+                        { key: "1024", label: "1 GB = 1024 MB" },
+                        { key: "1000", label: "1 GB = 1000 MB" },
+                      ]}
+                      value={form.traffic_base === 1000 ? "1000" : "1024"}
+                      onPick={(k) => pickBase(Number(k))}
+                    />
                   </Field>
                   <Field label="每月重置" hint="按商家时区，可精确到秒；改后本月重算" className="col-span-2 sm:col-span-1">
                     <div className="flex items-center gap-2">

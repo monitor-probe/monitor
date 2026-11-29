@@ -133,7 +133,9 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
         onInteractOutside={(e) => input.current?.parentElement?.contains(e.target as Element) && e.preventDefault()}
         onMouseDown={(e) => e.preventDefault()}
       >
-        <div role="listbox" id={id} aria-label={label} className="max-h-60 overflow-y-auto">
+        {/* The scrollbar's width stays reserved: typing narrows the list past
+            the point where it scrolls, which would otherwise shift each note. */}
+        <div role="listbox" id={id} aria-label={label} className="max-h-60 overflow-y-auto [scrollbar-gutter:stable]">
           {items.map((o, i) => (
             <div key={o.value || "\0"}>
               {o.value === "" && <div className="my-1 h-px bg-border" />}

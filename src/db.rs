@@ -89,6 +89,10 @@ CREATE TABLE IF NOT EXISTS node (
   expires_at    TEXT,
   remark        TEXT    NOT NULL DEFAULT '',
   traffic_limit INTEGER NOT NULL DEFAULT 0,
+  -- How the provider counts a GB: 1024 (GiB) or 1000. Bytes are stored as
+  -- bytes either way; this decides only how the allowance is entered and how
+  -- this node's traffic is written out.
+  traffic_base  INTEGER NOT NULL DEFAULT 1024,
   traffic_mode  TEXT    NOT NULL DEFAULT 'sum',
   traffic_reset_day INTEGER NOT NULL DEFAULT 1,
   -- When on the reset day the allowance resets, in seconds from midnight, and
@@ -256,7 +260,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 14;
+const SCHEMA_VERSION: i64 = 15;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -438,6 +442,10 @@ fn migrate_to_14(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "billing_timezone TEXT NOT NULL DEFAULT ''")
 }
 
+fn migrate_to_15(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -493,6 +501,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     if from < 14 {
         migrate_to_14(&tx)?;
     }
+    if from < 15 {
+        migrate_to_15(&tx)?;
+    }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
     Ok(())
@@ -543,6 +554,9 @@ pub struct Node {
     /// Monthly allowance in bytes; 0 means unmetered.
     #[serde(default)]
     pub traffic_limit: i64,
+    /// Bytes in the provider's KB: 1000 or 1024. Read back as 1024 unless 1000.
+    #[serde(default = "binary")]
+    pub traffic_base: u32,
     /// How the allowance is counted: sum, max, up or down.
     #[serde(default = "sum")]
     pub traffic_mode: String,
@@ -643,6 +657,7 @@ pub struct NodePatch {
     pub remark: Option<String>,
     pub public_remark: Option<String>,
     pub traffic_limit: Option<i64>,
+    pub traffic_base: Option<u32>,
     pub traffic_mode: Option<String>,
     pub traffic_reset_day: Option<u32>,
     pub traffic_reset_time: Option<u32>,
@@ -676,6 +691,9 @@ fn sum() -> String {
 }
 fn one() -> u32 {
     1
+}
+fn binary() -> u32 {
+    1024
 }
 
 #[derive(Serialize, Debug, Clone, Default, PartialEq)]
@@ -1319,9 +1337,9 @@ impl Db {
             // placed first.
             "INSERT INTO node (id, name, token, sort, public, price, currency, billing_cycle,
                                expires_at, remark, traffic_limit, traffic_mode, traffic_reset_day, created_at,
-                               group_name, traffic_reset_time, billing_timezone)
+                               group_name, traffic_reset_time, billing_timezone, traffic_base)
              VALUES (?14,?1,?2,(SELECT COALESCE(MIN(sort),1)-1 FROM node),?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,
-                     ?15,?16)",
+                     ?15,?16,?17)",
             params![
                 n.name,
                 token,
@@ -1338,7 +1356,8 @@ impl Db {
                 "",
                 id,
                 n.traffic_reset_time,
-                n.billing_timezone
+                n.billing_timezone,
+                n.traffic_base
             ],
         )?;
         // Created in a group, it joins that group's rows as a node moved into it
@@ -1411,7 +1430,8 @@ impl Db {
                                  group_name=COALESCE(?17,group_name),
                                  public_remark=COALESCE(?18,public_remark),
                                  traffic_reset_time=COALESCE(?19,traffic_reset_time),
-                                 billing_timezone=COALESCE(?20,billing_timezone)
+                                 billing_timezone=COALESCE(?20,billing_timezone),
+                                 traffic_base=COALESCE(?21,traffic_base)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1435,7 +1455,8 @@ impl Db {
                     n.group,
                     n.public_remark,
                     n.traffic_reset_time,
-                    n.billing_timezone
+                    n.billing_timezone,
+                    n.traffic_base
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -3037,7 +3058,7 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// Every read of the node list -- the public page, the live push, each sweep --
 /// maps all rows.
 const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
-     public_remark, traffic_limit, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
+     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
      cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
      group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
 
@@ -3060,6 +3081,8 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
         remark: s(),
         public_remark: s(),
         traffic_limit: n(),
+        // 1024 for anything but 1000, so no stored value divides by another.
+        traffic_base: if n() == 1000 { 1000 } else { 1024 },
         traffic_mode: s(),
         traffic_reset_day: n() as u32,
         traffic_reset_time: n() as u32,
@@ -3164,7 +3187,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap();
-            for &c in cols.iter().filter(|c| !["id", "public", "notify"].contains(*c)) {
+            for &c in cols.iter().filter(|c| !["id", "public", "notify", "traffic_base"].contains(*c)) {
                 let sql = format!("UPDATE node SET {c} = ?1 WHERE id = ?2");
                 if numeric.iter().any(|x| x == c) {
                     conn.execute(&sql, rusqlite::params![at(c), id]).unwrap();
@@ -3172,7 +3195,9 @@ mod tests {
                     conn.execute(&sql, rusqlite::params![c, id]).unwrap();
                 }
             }
-            conn.execute("UPDATE node SET public = 0, notify = 1 WHERE id = ?1", [id]).unwrap();
+            // The one value other than the default that it reads back as itself.
+            conn.execute("UPDATE node SET public = 0, notify = 1, traffic_base = 1000 WHERE id = ?1", [id])
+                .unwrap();
         }
         let n = db.node(id).unwrap().unwrap();
         let text = [
@@ -3222,14 +3247,14 @@ mod tests {
         for (got, want) in numbers {
             assert_eq!(got, at(want), "{want}");
         }
-        checked.extend(["id", "public", "notify", "expires_at"]);
+        checked.extend(["id", "public", "notify", "expires_at", "traffic_base"]);
         checked.sort_unstable();
         let mut all = cols.clone();
         all.sort_unstable();
         assert_eq!(checked, all, "every column of NODE_COLUMNS is checked");
         assert_eq!(
-            (n.id, n.public, n.notify, n.expires_at.as_deref()),
-            (id, false, true, Some("expires_at"))
+            (n.id, n.public, n.notify, n.expires_at.as_deref(), n.traffic_base),
+            (id, false, true, Some("expires_at"), 1000)
         );
     }
 
