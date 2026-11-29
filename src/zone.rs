@@ -122,10 +122,6 @@ impl Zone {
         self.local(at).date_naive()
     }
 
-    pub fn today(&self) -> NaiveDate {
-        self.date(Utc::now())
-    }
-
     /// The earliest instant at which the wall clock here reads `wall`, if any.
     fn exact(&self, wall: NaiveDateTime) -> Option<DateTime<Utc>> {
         match self {
@@ -263,7 +259,10 @@ mod tests {
     }
 
     /// Los Angeles skips 02:00-03:00 on 2026-03-08 and repeats 01:00-02:00 on
-    /// 2026-11-01.
+    /// 2026-11-01. Sydney, east of UTC, repeats 02:00-03:00 on 2026-04-05 and
+    /// skips it on 2026-10-04. The April change falls at 16:00 UTC the day
+    /// before, so that midnight, read as UTC, lies past it and resolves only
+    /// with the offset sampled a day earlier.
     #[test]
     fn a_wall_time_resolves_across_daylight_saving() {
         let la = Zone::parse("America/Los_Angeles").unwrap();
@@ -275,6 +274,22 @@ mod tests {
         assert_eq!(la.date(utc("2026-07-01 06:59:59")).to_string(), "2026-06-30");
         // Past the file's last transition, the rule in its footer applies.
         assert_eq!(la.instant(wall("2090-07-01 00:00:00")), utc("2090-07-01 07:00:00"));
+        let sydney = Zone::parse("Australia/Sydney").unwrap();
+        assert_eq!(
+            sydney.instant(wall("2026-04-05 00:00:00")),
+            utc("2026-04-04 13:00:00"),
+            "before the change"
+        );
+        assert_eq!(
+            sydney.instant(wall("2026-04-05 02:30:00")),
+            utc("2026-04-04 15:30:00"),
+            "the earlier of two"
+        );
+        assert_eq!(
+            sydney.instant(wall("2026-10-04 02:30:00")),
+            utc("2026-10-03 16:00:00"),
+            "the end of the gap"
+        );
         let nepal = Zone::parse("Asia/Kathmandu").unwrap();
         assert_eq!(nepal.instant(wall("2026-01-01 00:00:00")), utc("2025-12-31 18:15:00"));
     }
