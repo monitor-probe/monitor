@@ -97,10 +97,20 @@ export function zoneNames(): string[] {
   }
 }
 
+// One formatter per zone, kept: building one is most of the cost, about 0.1 ms
+// each, so a list of 418 zones took 26-44 ms per opening against 3 ms reusing
+// them (node, 2026-11-29). Each call still reads the offset at that moment.
+const OFFSET_FORMATS = new Map<string, Intl.DateTimeFormat>()
+
 /** A zone's offset now, as `utcOffset` writes it; undefined for a name the browser does not know. */
 export function zoneOffset(zone: string): string | undefined {
   try {
-    const name = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
+    let format = OFFSET_FORMATS.get(zone)
+    if (!format) {
+      format = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
+      OFFSET_FORMATS.set(zone, format)
+    }
+    const name = format
       .formatToParts(new Date())
       .find((p) => p.type === "timeZoneName")?.value
     // "GMT+08:00", or a bare "GMT" at zero.

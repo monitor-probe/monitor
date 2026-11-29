@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
 import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
-import { addMonths, clockSeconds, clockTime, hubZoneName, utcOffset } from "./format.ts"
+import { addMonths, clockSeconds, clockTime, hubZoneName, utcOffset, zoneOffset } from "./format.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -19,6 +19,12 @@ assert.equal(clockSeconds(""), 0)
 assert.equal(utcOffset(5 * 3600 + 45 * 60), "UTC+05:45")
 assert.equal(utcOffset(-(3 * 3600 + 30 * 60)), "UTC-03:30")
 assert.equal(utcOffset(0), "UTC+00:00")
+// The list beside a zone box, read again from the kept formatter.
+for (let i = 0; i < 2; i++) {
+  assert.equal(zoneOffset("Asia/Kathmandu"), "UTC+05:45")
+  assert.equal(zoneOffset("UTC"), "UTC+00:00")
+  assert.equal(zoneOffset("Nowhere/Gone"), undefined)
+}
 // Chrome's ICU name for this browser's zone, offered as the name the hub lists.
 assert.equal(hubZoneName("Asia/Calcutta", ["UTC", "Asia/Colombo", "Asia/Kolkata"]), "Asia/Kolkata")
 assert.equal(hubZoneName("Asia/Shanghai", ["UTC", "Asia/Shanghai"]), "Asia/Shanghai")

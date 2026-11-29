@@ -35,9 +35,9 @@ export function SuggestInput({ options, empty, label, value, onChange, maxLength
   const [typed, setTyped] = useState(false)
   const [active, setActive] = useState(0)
   const input = useRef<HTMLInputElement>(null)
-  // Built as the list opens, afresh each time: the zones' offsets take a
-  // formatter each, and the options can change while the box is on screen, as
-  // the hub's zones arriving after the dialog opened.
+  // Built as the list opens, afresh each time: a zone's offset is read as of
+  // that moment, and the options can change while the box is on screen, as the
+  // hub's zones arriving after the dialog opened.
   const [known, setKnown] = useState<Suggestion[] | null>(null)
   const all = known ?? []
   const name = value.trim()
