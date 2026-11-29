@@ -57,6 +57,48 @@ export function money(amount: number, currency: string): string {
   }
 }
 
+/** An offset in seconds as the hub writes it: UTC+08:00, UTC-03:30. */
+export function utcOffset(seconds: number): string {
+  const m = Math.round(Math.abs(seconds) / 60)
+  return `UTC${seconds < 0 ? "-" : "+"}${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`
+}
+
+/** This browser's offset now, in seconds east of UTC, as the hub reports its own. */
+export const browserOffset = () => -new Date().getTimezoneOffset() * 60
+
+/** This browser's IANA zone, or "" where it does not say. */
+export const browserZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone ?? ""
+
+/** The IANA zones the browser knows; an older browser without the list offers none. */
+export function zoneNames(): string[] {
+  try {
+    return Intl.supportedValuesOf("timeZone")
+  } catch {
+    return []
+  }
+}
+
+/** A zone's offset now, as `utcOffset` writes it; undefined for a name the browser does not know. */
+export function zoneOffset(zone: string): string | undefined {
+  try {
+    const name = new Intl.DateTimeFormat("en-US", { timeZone: zone, timeZoneName: "longOffset" })
+      .formatToParts(new Date())
+      .find((p) => p.type === "timeZoneName")?.value
+    // "GMT+08:00", or a bare "GMT" at zero.
+    return name?.replace(/^GMT$/, "GMT+00:00").replace("GMT", "UTC")
+  } catch {
+    return undefined
+  }
+}
+
+/** Seconds from midnight as HH:MM:SS, and back; an empty or malformed box is midnight. */
+export const clockTime = (seconds: number) =>
+  [seconds / 3600, (seconds % 3600) / 60, seconds % 60].map((n) => String(Math.floor(n)).padStart(2, "0")).join(":")
+export function clockSeconds(text: string): number {
+  const [h = 0, m = 0, s = 0] = text.split(":").map(Number)
+  return [h, m, s].every(Number.isInteger) ? h * 3600 + m * 60 + s : 0
+}
+
 // The hub stores these lengths under a name and any other as `<n>m`.
 const NAMED_CYCLES: Record<string, number> = { monthly: 1, quarterly: 3, semiannual: 6, yearly: 12, biennial: 24, triennial: 36 }
 

@@ -14,7 +14,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{json, Number};
@@ -59,12 +59,12 @@ static SESSION: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Copy)]
 pub struct Arrival {
     pub tick: Instant,
-    pub at: DateTime<Local>,
+    pub at: DateTime<Utc>,
 }
 
 impl Arrival {
     pub fn now() -> Self {
-        Self { tick: Instant::now(), at: Local::now() }
+        Self { tick: Instant::now(), at: Utc::now() }
     }
 
     fn minute(&self) -> i64 {
@@ -1024,6 +1024,9 @@ pub struct Reading {
     booted: Option<i64>,
     /// Whether this reading has been booked into the traffic row.
     booked: bool,
+    /// Unix seconds at which the node's next billing period starts, from the
+    /// last booking; `i64::MAX` before one.
+    reset: i64,
 }
 
 impl Reading {
@@ -1052,6 +1055,9 @@ impl Reading {
 /// - a new minute: book the held reading, dated by its own arrival, so a byte
 ///   moved before midnight still counts toward that day; where it was already
 ///   booked (reports a minute or more apart) book this one;
+/// - the node's billing reset passed within the minute: book the held reading,
+///   as at a new minute. Day boundaries fall on whole minutes, but a reset time
+///   may be set to the second;
 /// - otherwise book nothing.
 ///
 /// Per node rather than per session, and booked under one lock. A session
@@ -1063,23 +1069,27 @@ impl Reading {
 /// while another node's booking waits on the database. Per-node locks if a slow
 /// query ever holds reports up behind one.
 fn file(app: &App, node_id: i64, reading: Reading) -> Result<()> {
-    let book =
-        |r: &Reading| blocking(|| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted));
+    let book = |r: &Reading| {
+        blocking(|| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted))
+            .map(|t| t.next_reset)
+    };
     let mut held = held(app);
     // Whether the held reading, then this one, is booked.
     let (book_last, book_this) = match held.get(&node_id) {
         None => (false, true),
         Some(last) if !last.continued_by(&reading) => (!last.booked, true),
         Some(last) if last.arrival.minute() != reading.arrival.minute() => (!last.booked, last.booked),
+        Some(last) if reading.arrival.at.timestamp() >= last.reset => (!last.booked, false),
         Some(_) => (false, false),
     };
+    let mut reset = held.get(&node_id).map_or(i64::MAX, |last| last.reset);
     if book_last {
-        book(&held[&node_id])?;
+        reset = book(&held[&node_id])?;
     }
     if book_this {
-        book(&reading)?;
+        reset = book(&reading)?;
     }
-    held.insert(node_id, Reading { booked: book_this, ..reading });
+    held.insert(node_id, Reading { booked: book_this, reset, ..reading });
     Ok(())
 }
 
@@ -1139,7 +1149,7 @@ fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<
             // no boot time: taken as one, every epoch change would book.
             let uptime = counter(&metrics.uptime).filter(|up| *up > 0);
             let booted = uptime.map(|up| arrival.at.timestamp() - up);
-            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false }
+            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false, reset: i64::MAX }
         });
     let span = reading.as_ref().map(|r| (r.epoch.clone(), r.counters));
     if let Some(reading) = reading {
@@ -1272,10 +1282,10 @@ pub fn push_ping_tasks(app: &App, only: Option<i64>) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
+    use chrono::{Local, TimeZone};
 
     use super::*;
-    use crate::db::{Node, PingTask, Span};
+    use crate::db::{Node, NodePatch, PingTask, Span};
 
     fn app() -> App {
         App::for_test(Db::open(":memory:").unwrap())
@@ -1347,7 +1357,7 @@ mod tests {
         let base = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
         Arrival {
             tick: start + Duration::from_millis(ms),
-            at: base + chrono::Duration::milliseconds(ms as i64),
+            at: (base + chrono::Duration::milliseconds(ms as i64)).with_timezone(&Utc),
         }
     }
 
@@ -1717,16 +1727,24 @@ mod tests {
 
     /// Booking about once a minute must leave exactly what booking every report
     /// leaves -- the total, the month and the day -- across everything that
-    /// breaks a span: midnight on the first of the month, a reboot, a counter
-    /// that shrinks under an agent predating the epoch digest, and reports
-    /// minutes apart.
+    /// breaks a span: midnight on the first of the month, a billing reset 17 s
+    /// into a minute, a reboot, a counter that shrinks under an agent predating
+    /// the epoch digest, and reports minutes apart.
     ///
     /// Two nodes receive the same readings: one through `file`, the other booked
     /// on arrival.
     #[test]
     fn holding_readings_back_books_what_booking_every_one_would() {
+        for reset_time in [0, 17] {
+            holding_back_matches_booking_every_reading(reset_time);
+        }
+    }
+
+    fn holding_back_matches_booking_every_reading(reset_time: u32) {
         let app = app();
         let (held, every) = (node(&app), node(&app));
+        let patch = NodePatch { traffic_reset_time: Some(reset_time), ..Default::default() };
+        assert!(app.db.update_nodes(&[held, every], &patch).unwrap());
         let mut readings: Vec<(u64, &str, i64, i64)> = Vec::new();
         for second in 0..150 {
             let s = second as i64;
@@ -1752,7 +1770,14 @@ mod tests {
             file(
                 &app,
                 held,
-                Reading { epoch: epoch.into(), counters: (rx, tx), arrival, booted: None, booked: false },
+                Reading {
+                    epoch: epoch.into(),
+                    counters: (rx, tx),
+                    arrival,
+                    booted: None,
+                    booked: false,
+                    reset: i64::MAX,
+                },
             )
             .unwrap();
             app.db.accumulate(every, epoch, (rx, tx), arrival.at, None).unwrap();
@@ -1760,9 +1785,10 @@ mod tests {
         book_held(&app, Some(held));
 
         let (kept, booked) = (app.db.stored_traffic(held), app.db.stored_traffic(every));
-        assert_eq!(kept, booked);
+        assert_eq!(kept, booked, "reset at {reset_time} s");
         // The comparison is only as good as the boundary it spans.
-        assert_eq!(booked.month_start, "2026-02-01", "the period turned at midnight");
+        assert_eq!(booked.month_start, "2026-02-01", "the period turned at {reset_time} s past midnight");
+        assert!(booked.month_rx < booked.total_rx, "bytes fell on both sides of the reset");
         assert!(booked.day_rx > 0 && booked.total_rx > booked.day_rx, "bytes fell on both sides of midnight");
     }
 
@@ -1850,6 +1876,7 @@ mod tests {
                 arrival: at(secs),
                 booted: None,
                 booked: false,
+                reset: i64::MAX,
             };
             file(&app, id, reading(rx, 0)).unwrap();
             file(&app, id, reading(rx + 700, 5)).unwrap();

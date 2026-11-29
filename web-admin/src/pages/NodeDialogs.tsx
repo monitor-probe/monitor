@@ -1,18 +1,18 @@
-import { useEffect, useId, useRef, useState } from "react"
-import { Check, ChevronDown } from "lucide-react"
+import { useRef, useState } from "react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { Popover, PopoverAnchor, PopoverContent } from "@/components/ui/popover"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
 import { Field, OptionRow } from "@/components/common"
 import { nameText, NodePicker } from "@/components/pickers"
+import { SuggestInput, ZoneInput } from "@/components/suggest"
 import { api, changes, GIB, type Node, trafficCorrection } from "@/lib/api"
-import { addMonths, cycleMonths } from "@/lib/format"
+import { addMonths, clockSeconds, clockTime, cycleMonths, utcOffset } from "@/lib/format"
+import { useSettings, zonesOf } from "@/lib/settings"
 
 // Counters the panel can correct after migration or an accounting error.
 const TRAFFIC_FIELDS = [
@@ -28,135 +28,26 @@ const TRAFFIC_MODES: Record<string, string> = {
   down: "仅下行",
 }
 
-// Free text, with the groups already in use offered, so a group is picked
-// rather than retyped, where a typo would start a second one. A list of its own
-// rather than a <datalist>: Chrome draws that as a tooltip and filters it by the
-// text already in the box, so a grouped node was offered only its own group.
-// The whole list shows on opening; typing narrows it without highlighting, so
-// Enter keeps a new name that merely prefixes an existing one.
 function GroupInput({ nodes, value, onChange }: {
   nodes: Pick<Node, "group">[]
   value: string
   onChange: (value: string) => void
 }) {
-  const id = useId()
-  const [open, setOpen] = useState(false)
-  const [typed, setTyped] = useState(false)
-  const [active, setActive] = useState(0)
-  const input = useRef<HTMLInputElement>(null)
   const counts = new Map<string, number>()
   for (const n of nodes) if (n.group) counts.set(n.group, (counts.get(n.group) ?? 0) + 1)
-  const name = value.trim()
-  const query = typed ? name.toLowerCase() : ""
-  const matches = [...counts.keys()].filter((g) => g.toLowerCase().includes(query))
-  // "" is 未分组, offered last while the list is not being narrowed.
-  const items = query ? matches : [...matches, ""]
-  const fresh = typed && name !== "" && !counts.has(name)
-  const shown = open && (matches.length > 0 || fresh)
-
-  useEffect(() => {
-    if (shown) document.getElementById(`${id}-${active}`)?.scrollIntoView({ block: "nearest" })
-  }, [id, active, shown])
-
-  const show = () => {
-    setTyped(false)
-    setActive(Math.max(0, [...counts.keys(), ""].indexOf(name)))
-    setOpen(true)
-  }
-  const pick = (group: string) => {
-    onChange(group)
-    setTyped(false)
-    setOpen(false)
-  }
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault()
-      if (!shown) return show()
-      if (!items.length) return
-      const down = e.key === "ArrowDown"
-      setActive((i) => (i < 0 ? (down ? 0 : items.length - 1) : (i + (down ? 1 : -1) + items.length) % items.length))
-    } else if (e.key === "Enter" && shown) {
-      e.preventDefault()
-      if (items[active] !== undefined) pick(items[active])
-      else setOpen(false)
-    }
-  }
-
   if (!counts.size) {
     return <Input maxLength={13} value={value} onChange={(e) => onChange(e.target.value)} placeholder="未分组" />
   }
   return (
-    <Popover open={shown} onOpenChange={setOpen}>
-      <PopoverAnchor asChild>
-        <div className="relative">
-          <Input
-            ref={input}
-            role="combobox"
-            aria-expanded={shown}
-            aria-controls={id}
-            aria-autocomplete="list"
-            aria-activedescendant={shown && items[active] !== undefined ? `${id}-${active}` : undefined}
-            maxLength={13}
-            value={value}
-            placeholder="未分组"
-            className="pr-9"
-            onChange={(e) => {
-              onChange(e.target.value)
-              setTyped(true)
-              setActive(-1)
-              setOpen(true)
-            }}
-            onClick={show}
-            onKeyDown={onKeyDown}
-          />
-          {/* Not a tab stop, and keeps the focus in the box it opens a list for. */}
-          <button
-            type="button"
-            tabIndex={-1}
-            aria-label="选择分组"
-            className="absolute inset-y-0 right-0 flex w-9 items-center justify-center text-muted-foreground"
-            onMouseDown={(e) => {
-              e.preventDefault()
-              if (shown) return setOpen(false)
-              input.current?.focus()
-              show()
-            }}
-          >
-            <ChevronDown className={`size-4 opacity-50 transition-transform ${shown ? "rotate-180" : ""}`} />
-          </button>
-        </div>
-      </PopoverAnchor>
-      <PopoverContent
-        align="start"
-        className="w-(--radix-popover-trigger-width) p-1"
-        onOpenAutoFocus={(e) => e.preventDefault()}
-        onCloseAutoFocus={(e) => e.preventDefault()}
-        // The box and its button sit outside the list; pressing them is not a dismissal.
-        onInteractOutside={(e) => input.current?.parentElement?.contains(e.target as Element) && e.preventDefault()}
-        onMouseDown={(e) => e.preventDefault()}
-      >
-        <div role="listbox" id={id} aria-label="已有分组" className="max-h-60 overflow-y-auto">
-          {items.map((group, i) => (
-            <div key={group || "\0"}>
-              {group === "" && <div className="my-1 h-px bg-border" />}
-              <div
-                id={`${id}-${i}`}
-                role="option"
-                aria-selected={group === name}
-                onMouseEnter={() => setActive(i)}
-                onClick={() => pick(group)}
-                className={`relative flex cursor-default items-center gap-2 rounded-sm py-1.5 pr-8 pl-2 text-sm select-none ${i === active ? "bg-accent text-accent-foreground" : ""}`}
-              >
-                <span className={`truncate ${group ? "" : "text-muted-foreground"}`}>{group || "未分组"}</span>
-                {group && <span className="tnum ml-auto shrink-0 text-xs text-muted-foreground">{counts.get(group)} 台</span>}
-                {group === name && <Check className="absolute right-2 size-4" />}
-              </div>
-            </div>
-          ))}
-          {fresh && <p className="px-2 py-1.5 text-xs text-muted-foreground">新分组「{name}」，保存后生效</p>}
-        </div>
-      </PopoverContent>
-    </Popover>
+    <SuggestInput
+      options={() => [...counts].map(([group, n]) => ({ value: group, note: `${n} 台` }))}
+      empty="未分组"
+      label="分组"
+      value={value}
+      onChange={onChange}
+      maxLength={13}
+      fresh={(name) => `新分组「${name}」，保存后生效`}
+    />
   )
 }
 
@@ -271,6 +162,16 @@ export function CreateNode({ onClose, onSaved }: {
   )
 }
 
+// What a node without a billing zone follows, for the empty choice to name,
+// and the zones the hub can resolve.
+function useHubZone() {
+  const { s } = useSettings(true)
+  if (!s) return { label: "加载中", zones: [] }
+  const name = String(s.timezone || s.timezone_system || "")
+  const offset = utcOffset(Number(s.timezone_offset ?? 0))
+  return { label: name ? `${name}，${offset}` : offset, zones: zonesOf(s) }
+}
+
 export function NodeForm({ node, nodes, onClose, onSaved }: {
   node: Node
   nodes: Node[]
@@ -281,6 +182,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
   const [limitGib, setLimitGib] = useState(String(node.traffic_limit / GIB || ""))
   // Text, as the limit is: a number state turns an emptied box into 0.
   const [resetDay, setResetDay] = useState(String(node.traffic_reset_day))
+  const [resetTime, setResetTime] = useState(clockTime(node.traffic_reset_time ?? 0))
+  const hubZone = useHubZone()
   const [saving, setSaving] = useState(false)
   const gib = (bytes: number) => String(Number((bytes / GIB).toFixed(3)))
   const [traffic, setTraffic] = useState(() =>
@@ -306,6 +209,8 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
       traffic_mode: form.traffic_mode,
       traffic_limit: Math.round(Number(limitGib) * GIB),
       traffic_reset_day: resetOn,
+      traffic_reset_time: clockSeconds(resetTime),
+      billing_timezone: (form.billing_timezone ?? "").trim(),
       notify: !!form.notify,
       ipv4_pin: (form.ipv4_pin ?? "").trim(),
       ipv6_pin: (form.ipv6_pin ?? "").trim(),
@@ -398,6 +303,17 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                 </Field>
                 <Field label="每月重置日" hint="1–31，改后本月重算，总量不变">
                   <Input type="number" min={1} max={31} value={resetDay} onChange={(e) => setResetDay(e.target.value)} />
+                </Field>
+                <Field label="重置时刻" hint="商家时区的时刻，精确到秒">
+                  <Input type="time" step={1} value={resetTime} onChange={(e) => setResetTime(e.target.value)} />
+                </Field>
+                <Field label="商家时区" hint="流量重置与到期日都按它算" className="col-span-full sm:col-span-2">
+                  <ZoneInput
+                    zones={hubZone.zones}
+                    empty={`跟随 hub（${hubZone.label}）`}
+                    value={form.billing_timezone ?? ""}
+                    onChange={(v) => set("billing_timezone", v)}
+                  />
                 </Field>
               </div>
               <details className="rounded-lg border bg-muted/30 px-3 py-2.5">
@@ -585,6 +501,7 @@ export function BillingForm({ node, onClose, onSaved }: {
               </Field>
               <Field
                 label="到期时间"
+                hint={node.billing_timezone ? `按 ${node.billing_timezone} 的日期跨日` : "按 hub 的时区跨日"}
                 action={renewable && (
                   <Button
                     type="button"

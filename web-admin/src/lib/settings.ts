@@ -3,7 +3,10 @@ import { toast } from "sonner"
 
 import { api } from "@/lib/api"
 
-export type Settings = Record<string, string | boolean | number>
+export type Settings = Record<string, string | boolean | number | string[]>
+
+/** The zones the hub's tzdata lists, which its time-zone boxes offer. */
+export const zonesOf = (s: Settings | null): string[] => (Array.isArray(s?.timezones) ? s.timezones : [])
 
 // Three pages write settings, and each loads only what it displays. `quiet` is
 // for a reader with defaults to fall back on; on a page that writes them, a
@@ -23,7 +26,8 @@ export function useSettings(quiet = false) {
         return false
       }
       toast.success(done)
-      // Only the saved keys and the `*_set` flags are taken from the hub: a
+      // Only the saved keys, the `*_set` flags and what the hub derives from
+      // them (the address it recognizes, the offset dates follow) are taken: a
       // credential comes back as a flag, so the typed value must not linger,
       // while another card's unsaved edits on the same page must survive. A
       // failed read leaves the form as typed; the save itself stands.
@@ -31,7 +35,7 @@ export function useSettings(quiet = false) {
         const fresh = await api<Settings>("/settings")
         setS((old) => {
           const next = { ...old }
-          for (const key of [...Object.keys(patch), "your_address"]) next[key] = fresh[key]
+          for (const key of [...Object.keys(patch), "your_address", "timezone_offset"]) next[key] = fresh[key]
           for (const [key, value] of Object.entries(fresh)) if (key.endsWith("_set")) next[key] = value
           return next
         })
