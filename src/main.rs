@@ -31,6 +31,7 @@ mod db;
 mod frontend;
 mod notify;
 mod recurring;
+mod zone;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -43,7 +44,7 @@ use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use chrono::{DateTime, Local, Months, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Months, NaiveDate, Utc};
 use tokio::signal::unix::{signal, SignalKind};
 use tower_http::compression::Predicate;
 use tracing::{info, warn};
@@ -657,6 +658,18 @@ async fn run() -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     info!("listening on {} ({url})", listener.local_addr()?);
+    // A hub on UTC by accident -- a container without TZ, a VPS as delivered --
+    // starts "today" at the wrong hour without any other sign.
+    let hub_zone = app.db.hub_zone().describe();
+    info!("dates follow {hub_zone}");
+    for (zone, owner) in api::unresolved_zones(&app) {
+        match owner {
+            None => warn!("time zone {zone} is set but not in the host's zoneinfo; dates follow {hub_zone} until tzdata provides it"),
+            Some(node) => warn!(
+                "node {node}: billing zone {zone} is not in the host's zoneinfo; it follows the hub's until tzdata provides it"
+            ),
+        }
+    }
     serve(listener, router(app)).await;
     // The readings held back from the traffic rows. Unbooked, they cost nothing
     // to a node that reports again under the same boot, but a node rebooting
@@ -993,10 +1006,11 @@ fn renewed(expires: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDat
 }
 
 fn renew_online_nodes(app: &App) -> Result<()> {
-    // The hub's local timezone, as with the traffic boundaries: an expiry date
-    // is one a person entered, and on a UTC+8 hub `Utc` reports the previous day
-    // until 08:00 while the panel already shows it expired.
-    let today = Local::now().date_naive();
+    // Each node's billing zone, the calendar its provider bills on and the one
+    // `expires_in` counts by: on a UTC+8 provider's plan, `Utc` would report the
+    // previous day until 08:00 while the pages already show it expired.
+    let hub = app.db.hub_zone();
+    let now = Utc::now();
     let online: Vec<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
     let mut rolled = Vec::new();
@@ -1007,6 +1021,7 @@ fn renew_online_nodes(app: &App) -> Result<()> {
         let Some(expires) = node.expires_at.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()) else {
             continue;
         };
+        let today = zone::Zone::billing(&node.billing_timezone, &hub).date(now);
         let Some(next) = renewed(expires, &node.billing_cycle, today) else { continue };
         app.db.set_expiry(node.id, &next.to_string())?;
         info!("node {} is still up past {expires}, expiry rolled to {next}", node.name);
@@ -1016,15 +1031,18 @@ fn renew_online_nodes(app: &App) -> Result<()> {
     Ok(())
 }
 
-/// Rolls over expiry dates, expires sessions, sends the daily expiry digest and
-/// folds and trims history: once at startup, then on the hour of the hub's clock.
+/// Rolls over expiry dates, expires sessions and sends the daily expiry digest
+/// once at startup and then every quarter hour of UTC; folds and trims history
+/// once an hour.
 ///
-/// On the hour because renewal falls due when the hub's date changes. Passes
-/// counted from startup would leave an online node shown expired for up to an
-/// hour after midnight; aligned, the midnight pass rolls it forward within
-/// seconds. A node that comes back online past its expiry date waits for the
-/// next hour.
+/// On the quarter hour because renewal falls due when a node's billing date
+/// changes, at midnight in its zone, and every zone's midnight -- +05:45 and
+/// -03:30 among them -- falls on one. Passes counted from startup would leave an
+/// online node shown expired for up to a pass after midnight; aligned, the
+/// midnight pass rolls it forward within seconds. A node that comes back online
+/// past its expiry date waits for the next pass.
 async fn housekeeping(app: Shared) {
+    let mut folded = None;
     loop {
         // First, so the midnight pass does not wait on anything below.
         if let Err(e) = renew_online_nodes(&app) {
@@ -1034,10 +1052,15 @@ async fn housekeeping(app: Shared) {
             warn!("expiring sessions failed: {e:#}");
         }
         // After the roll-over, so the digest lists dates as they now stand.
-        match notify::expiry_digest(&app, Local::now()) {
+        match notify::expiry_digest(&app, Utc::now()) {
             Ok(Some(note)) => notify::send(&app, note),
             Ok(None) => {}
             Err(e) => warn!("expiry digest failed: {e:#}"),
+        }
+        let hour = Utc::now().timestamp().div_euclid(3_600);
+        if folded.replace(hour) == Some(hour) {
+            tokio::time::sleep(until_next_quarter(Utc::now())).await;
+            continue;
         }
         // Last, and off the runtime: the first pass after an upgrade folds every
         // hour still held in minute rows and prunes the week's excess, which
@@ -1060,14 +1083,14 @@ async fn housekeeping(app: Shared) {
         if let Err(e) = done.map_err(anyhow::Error::from).and_then(|r| r) {
             warn!("maintaining history failed: {e:#}");
         }
-        tokio::time::sleep(until_next_hour(Local::now())).await;
+        tokio::time::sleep(until_next_quarter(Utc::now())).await;
     }
 }
 
-/// Time from `now` to the start of the next hour on its clock. Read afresh on
-/// every pass, so a clock step or a daylight-saving change shifts no later one.
-fn until_next_hour<Tz: TimeZone>(now: DateTime<Tz>) -> std::time::Duration {
-    std::time::Duration::from_secs(u64::from(3_600 - now.minute() * 60 - now.second()))
+/// Time from `now` to the next quarter hour. Read afresh on every pass, so a
+/// clock step shifts no later one.
+fn until_next_quarter(now: DateTime<Utc>) -> std::time::Duration {
+    std::time::Duration::from_secs((900 - now.timestamp().rem_euclid(900)) as u64)
 }
 
 /// Which answers the hub compresses. Not the agent binary, already compressed,
@@ -1120,6 +1143,7 @@ mod tests {
     use super::*;
 
     use axum::http::{StatusCode, Uri};
+    use chrono::{Local, TimeZone};
 
     /// The reports' writes reach the file within a `db::BATCH` while nothing
     /// else touches the database. Otherwise they would wait for the next panel
@@ -1351,13 +1375,16 @@ mod tests {
         assert_eq!(expiry(ids[1]), yesterday, "the offline one is left to lapse");
     }
 
-    /// The hour is the local one, which in a half-hour zone is not UTC's.
+    /// Midnight in a quarter-hour zone falls on a pass as well.
     #[test]
-    fn housekeeping_wakes_on_the_local_hour() {
-        let india = chrono::FixedOffset::east_opt(5 * 3_600 + 1_800).unwrap();
-        let at = |h, m, s| until_next_hour(india.with_ymd_and_hms(2026, 9, 23, h, m, s).unwrap()).as_secs();
+    fn housekeeping_wakes_on_every_zones_midnight() {
+        let nepal = chrono::FixedOffset::east_opt(5 * 3_600 + 45 * 60).unwrap();
+        let at = |h, m, s| {
+            until_next_quarter(nepal.with_ymd_and_hms(2026, 9, 23, h, m, s).unwrap().with_timezone(&Utc))
+                .as_secs()
+        };
         assert_eq!(at(23, 59, 30), 30, "the midnight pass lands as the date changes");
-        assert_eq!(at(10, 0, 0), 3_600);
+        assert_eq!(at(10, 0, 0), 900);
     }
 
     #[tokio::test]

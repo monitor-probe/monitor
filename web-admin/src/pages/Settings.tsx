@@ -7,7 +7,9 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 
 import { Field, SwitchRow } from "@/components/common"
-import { useSettings } from "@/lib/settings"
+import { ZoneInput } from "@/components/suggest"
+import { browserOffset, browserZone, hubZoneName, utcOffset } from "@/lib/format"
+import { unresolvedOf, useSettings, zonesOf } from "@/lib/settings"
 
 // The hub's limit on each icon, which keeps both under its 64 KiB body limit.
 const ICON_BYTES = 20 * 1024
@@ -69,6 +71,11 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
   const iconPicker = useRef<HTMLInputElement>(null)
   if (!s) return null
   const cdnOnly = s.origin_cdn_only === "on"
+  // The offset dates follow now against this browser's: a hub on UTC by
+  // accident starts "today" at the wrong hour without any other sign.
+  const hubOffset = Number(s.timezone_offset ?? 0)
+  const here = hubZoneName(browserZone(), zonesOf(s))
+  const offZone = hubOffset !== browserOffset()
   // Applied on its own, as soon as a file is picked: a picked file is already a
   // decision, and the form's save button below is easy to miss for it.
   const saveIcons = (icons: { favicon: string; touch_icon: string }, done: string) =>
@@ -148,6 +155,34 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
             </div>
           </Field>
           <Field
+            label="时区"
+            hint={`今日流量、到期汇总和通知时间按它算，当前 ${utcOffset(hubOffset)}`}
+          >
+            <ZoneInput
+              zones={zonesOf(s)}
+              empty={`跟随系统（${String(s.timezone_system || "名称未知")}）`}
+              value={String(s.timezone ?? "")}
+              onChange={(v) => set("timezone", v)}
+            />
+            {unresolvedOf(s).includes(String(s.timezone ?? "")) && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                {String(s.timezone)} 在 hub 所在机器上找不到，现按系统时区计算；装上 tzdata 即恢复
+              </p>
+            )}
+            {offZone && (
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-amber-600 dark:text-amber-400">
+                <span>
+                  hub 按 {utcOffset(hubOffset)} 计日期，这台浏览器是 {utcOffset(browserOffset())}
+                </span>
+                {here && s.timezone !== here && (
+                  <Button size="xs" variant="outline" onClick={() => set("timezone", here)}>
+                    改用 {here}
+                  </Button>
+                )}
+              </p>
+            )}
+          </Field>
+          <Field
             label="GitHub 代理"
             hint="留空直连，只在 hub 拉不到 GitHub Release 时填"
             helpWidth="max-w-58 min-[376px]:max-w-86"
@@ -204,6 +239,7 @@ export function SettingsTab({ onSaved }: { onSaved: () => void }) {
                 // being the one value this key's write path refuses.
                 retention_days: String(s.retention_days || "30"),
                 github_proxy: String(s.github_proxy ?? ""),
+                timezone: String(s.timezone ?? "").trim(),
                 origin_cdn_only: s.origin_cdn_only === "on" ? "on" : "off",
                 public_page: s.public_page === "off" ? "off" : "on",
               }).then((ok) => ok && onSaved())

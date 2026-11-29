@@ -10,7 +10,7 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
@@ -20,6 +20,7 @@ use crate::auth::{
     authed, client_ip, current_session, hash_password, issue_session, issued_at, random_token, with_cookies,
 };
 use crate::db::{self, Db, Node, NodePatch, PingTask, Traffic, TrafficPatch};
+use crate::zone::Zone;
 use crate::{agent_ws, App, Shared};
 
 /// Present only on requests carrying a valid session. Handlers taking it cannot
@@ -218,6 +219,8 @@ struct NodeView<'a> {
     agent_version: &'a str,
     arch: &'a str,
     billing_cycle: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    billing_timezone: Option<&'a str>,
     country: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     country_auto: Option<&'a str>,
@@ -277,6 +280,8 @@ struct NodeView<'a> {
     traffic_limit: i64,
     traffic_mode: &'a str,
     traffic_reset_day: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic_reset_time: Option<u32>,
     virt: &'a str,
 }
 
@@ -338,7 +343,8 @@ fn node_view<'a>(
     current: Option<&'a Agent>,
     traffic: &'a Traffic,
     full: bool,
-    now: DateTime<Local>,
+    now: DateTime<Utc>,
+    hub: &Zone,
 ) -> NodeView<'a> {
     // The three capacities arrive in every `Metrics`. The stored figure follows the
     // reports a minute at a time and as the session ends, so it lags a disk mounted
@@ -383,6 +389,7 @@ fn node_view<'a>(
         agent_version: &node.agent_version,
         arch: &node.arch,
         billing_cycle: &node.billing_cycle,
+        billing_timezone: private(&node.billing_timezone),
         // A country rather than an address: it indicates which region a node sits
         // in, which is what a status page conveys, without locating it. The
         // address it was derived from remains behind the panel.
@@ -398,15 +405,15 @@ fn node_view<'a>(
         day_tx: traffic.day_tx,
         disk_total: live("disk_total", node.disk_total),
         expires_at: node.expires_at.as_deref(),
-        // Counted on the hub's calendar, the one renewal follows. A page counting
-        // on the visitor's clock would, with the hub on UTC and the visitor on
-        // UTC+8, show every online node expired for eight hours each cycle
-        // before the hub rolls its date forward.
+        // Counted on the node's billing calendar, the one renewal follows. A page
+        // counting on the visitor's clock would, with the provider on UTC and the
+        // visitor on UTC+8, show every online node expired for eight hours each
+        // cycle before the hub rolls its date forward.
         expires_in: node
             .expires_at
             .as_deref()
             .and_then(|d| d.parse::<NaiveDate>().ok())
-            .map(|d| (d - now.date_naive()).num_days()),
+            .map(|d| (d - Zone::billing(&node.billing_timezone, hub).date(now)).num_days()),
         // Named by the operator for the status page to divide the list by, so
         // public like the node's name. Empty is ungrouped.
         group: &node.group,
@@ -449,6 +456,7 @@ fn node_view<'a>(
         traffic_limit: node.traffic_limit,
         traffic_mode: &node.traffic_mode,
         traffic_reset_day: node.traffic_reset_day,
+        traffic_reset_time: full.then_some(node.traffic_reset_time),
         virt: &node.virt,
     }
 }
@@ -464,13 +472,16 @@ fn with_visible_nodes<T>(
 ) -> Result<T, anyhow::Error> {
     let nodes = app.db.nodes()?;
     let traffic = app.db.all_traffic();
+    // Read before the agents' lock, as the two above are: a read of the
+    // database can wait on a batch commit.
+    let hub = app.db.hub_zone();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
-    let now = Local::now();
+    let now = Utc::now();
     let views: Vec<_> = nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now))
+        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now, &hub))
         .collect();
     Ok(f(&views))
 }
@@ -1074,7 +1085,53 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
+        .or_else(|| reset_error(node.traffic_reset_time, node.billing_timezone.as_mut()))
         .or_else(|| pins(node))
+}
+
+/// Checks the reset time and the billing zone, trimmed, or names the one that
+/// cannot be stored.
+fn reset_error(time: Option<u32>, zone: Option<&mut String>) -> Option<&'static str> {
+    if time.is_some_and(|t| t >= 86_400) {
+        return Some("重置时刻要在 00:00:00 到 23:59:59 之间");
+    }
+    if let Some(name) = zone {
+        *name = name.trim().to_owned();
+        if Zone::parse(name).is_none() {
+            return Some(zone_refusal("商家时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随 hub"));
+        }
+    }
+    None
+}
+
+/// Zone names stored in the settings or on nodes that the host's zoneinfo no
+/// longer holds -- tzdata removed, or a zone an update dropped -- each with
+/// what stored it: the hub (`None`) or a node's name. Dates then follow the
+/// fallback without an error, so startup logs them and the panel marks them.
+pub fn unresolved_zones(app: &App) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<_> = app
+        .db
+        .get("timezone")
+        .filter(|name| Zone::parse(name).is_none())
+        .map(|name| (name, None))
+        .into_iter()
+        .collect();
+    for node in app.db.nodes().unwrap_or_default() {
+        if Zone::parse(&node.billing_timezone).is_none() {
+            out.push((node.billing_timezone, Some(node.name)));
+        }
+    }
+    out
+}
+
+/// Why a zone name was refused: the host when it has no zoneinfo to look any
+/// name up in, the name otherwise.
+fn zone_refusal(otherwise: &'static str) -> &'static str {
+    if Zone::missing_database() {
+        "这台机器没有时区数据，先装 tzdata 再设时区"
+    } else {
+        otherwise
+    }
 }
 
 /// Normalizes the values set by hand, or names the one that cannot stand. Each
@@ -1142,6 +1199,7 @@ pub async fn create_node(
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
+        .or_else(|| reset_error(Some(node.traffic_reset_time), Some(&mut node.billing_timezone)))
     {
         return bad(message);
     }
@@ -1650,6 +1708,7 @@ const READABLE_SETTINGS: &[&str] = &[
     "favicon",
     "touch_icon",
     "origin_cdn_only",
+    "timezone",
 ];
 
 // ---- the database itself ----
@@ -1799,6 +1858,7 @@ pub async fn db_stats(_: Admin, State(app): State<Shared>) -> Response {
 /// outlives the download.
 pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
     let path = scratch_path(&app, "backup");
+    let stamp = app.db.hub_zone().local(Utc::now()).format("%Y%m%d-%H%M%S");
     // Off the runtime: this reads the entire database, through a connection of
     // its own, so the agents' writes continue meanwhile. Opened and unlinked on
     // the same thread: a client that disconnects during the copy drops this
@@ -1818,10 +1878,7 @@ pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
                 (header::CONTENT_LENGTH, size.to_string()),
                 // The entire credential store: no shared cache may retain a copy.
                 (header::CACHE_CONTROL, "no-store".to_owned()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"monitor-{}.db\"", Local::now().format("%Y%m%d-%H%M%S")),
-                ),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"monitor-{stamp}.db\"")),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(tokio::fs::File::from_std(file))),
         )
@@ -2430,6 +2487,13 @@ pub async fn settings(
     // both stored names.
     out.insert("register_key".into(), json!(app.db.get("register_key").unwrap_or_default()));
     out.insert("register_left".into(), json!(register_left(&app)));
+    // What an unset `timezone` follows, and the offset dates follow now, for
+    // the panel to set beside the browser's own.
+    out.insert("timezone_system".into(), json!(Zone::system_name()));
+    out.insert("timezone_offset".into(), json!(app.db.hub_zone().offset(Utc::now()).local_minus_utc()));
+    out.insert("timezones".into(), json!(Zone::names()));
+    let unresolved: Vec<String> = unresolved_zones(&app).into_iter().map(|(zone, _)| zone).collect();
+    out.insert("timezones_unresolved".into(), json!(unresolved));
     crate::notify::settings(&app, &mut out);
     Json(Value::Object(out))
 }
@@ -2474,6 +2538,12 @@ fn setting_error(app: &App, key: &str, value: &Value) -> Option<String> {
         "admin_password" => None,
         "origin_cdn_only" if !matches!(value, "" | "on" | "off") => {
             Some("源站只允许 CDN 访问：取值是 on 或 off".into())
+        }
+        // An unchanged value passes: the whole settings card is saved at once,
+        // and a stored zone the host has since lost would otherwise refuse every
+        // other field with it.
+        "timezone" if Zone::parse(value).is_none() && app.db.get("timezone").as_deref() != Some(value) => {
+            Some(zone_refusal("时区要填 IANA 时区名，如 Asia/Shanghai；留空跟随系统").into())
         }
         k if k.starts_with("notify_") => crate::notify::setting_error(k, value),
         k if READABLE_SETTINGS.contains(&k) || k == "github_client_secret" => None,
@@ -2525,6 +2595,7 @@ mod tests {
     // Sessions remain hashed; only node tokens are stored in the clear.
     use crate::auth::sha256;
     use crate::db::{Db, Span};
+    use chrono::Local;
 
     /// Every visible node as a `Value`, for assertions on single fields.
     fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
@@ -3681,6 +3752,9 @@ mod tests {
             json!({"name": "x", "billing_cycle": "0m"}),
             json!({"name": "x", "billing_cycle": "1201m"}),
             json!({"name": "x", "billing_cycle": "weekly"}),
+            json!({"name": "x", "traffic_reset_time": 86_400}),
+            json!({"name": "x", "billing_timezone": "UTC+8"}),
+            json!({"name": "x", "billing_timezone": "../zoneinfo/UTC"}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -3893,6 +3967,7 @@ mod tests {
         ];
         let panel = [
             "addresses",
+            "billing_timezone",
             "country_auto",
             "country_pin",
             "hostname",
@@ -3906,6 +3981,7 @@ mod tests {
             "ipv6_pin",
             "notify",
             "remark",
+            "traffic_reset_time",
         ];
         let view = &visible_nodes(&app, false).unwrap()[0];
         assert_eq!(keys(view), public);
@@ -4288,6 +4364,32 @@ mod tests {
         let saved = save(json!({"public_page": "off", "retention_days": "7"})).await;
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(app.db.get("retention_days").as_deref(), Some("7"));
+
+        // A zone is an IANA name the host knows, or empty for its own.
+        assert_eq!(save(json!({"timezone": "Asia/shanghai"})).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.db.get("timezone"), None);
+        assert_eq!(save(json!({"timezone": "Asia/Kathmandu"})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.hub_zone().offset(Utc::now()).local_minus_utc(), 5 * 3_600 + 45 * 60);
+        assert_eq!(save(json!({"timezone": ""})).await.status(), StatusCode::OK);
+        assert_eq!(app.db.hub_zone(), Zone::System);
+
+        // A zone stored earlier that the host no longer has: reported, and an
+        // unchanged copy of it does not hold back the rest of the card.
+        app.db.set("timezone", "Nowhere/Gone").unwrap();
+        let id = app.db.create_node(&Node { name: "n".into(), ..Default::default() }, "lost-zone").unwrap();
+        app.db.execute_for_test(&format!("UPDATE node SET billing_timezone='Atlantis/Lost' WHERE id={id}"));
+        assert_eq!(
+            unresolved_zones(&app),
+            [("Nowhere/Gone".to_owned(), None), ("Atlantis/Lost".to_owned(), Some("n".to_owned()))]
+        );
+        let saved = save(json!({"site_name": "改名", "timezone": "Nowhere/Gone"})).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+        assert_eq!(app.db.get("site_name").as_deref(), Some("改名"));
+        assert_eq!(
+            save(json!({"timezone": "Nowhere/Else"})).await.status(),
+            StatusCode::BAD_REQUEST,
+            "a new one is checked"
+        );
     }
 
     /// A step of seconds back keeps a window open; a deadline hours ahead, left

@@ -16,7 +16,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -24,6 +24,7 @@ use tracing::{debug, warn};
 
 use crate::api::{answer, Admin};
 use crate::recurring::Recurring;
+use crate::zone::Zone;
 use crate::{App, Shared};
 
 /// One alert. `node` lists the node names it concerns, comma-separated, and is
@@ -184,9 +185,11 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
         "notify_webhook_url" => (!reqwest::Url::parse(value)
             .is_ok_and(|u| matches!(u.scheme(), "http" | "https")))
         .then_some("Webhook URL 必须以 http:// 或 https:// 开头"),
-        "notify_webhook_body" => serde_json::from_str::<Value>(&render(value, &sample(), r#"s"i\te"#, true))
-            .is_err()
-            .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里"),
+        "notify_webhook_body" => {
+            serde_json::from_str::<Value>(&render(value, &sample(), r#"s"i\te"#, Zone::System, true))
+                .is_err()
+                .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里")
+        }
         _ => return Some(format!("没有这个设置项：{key}")),
     };
     problem.map(Into::into)
@@ -223,8 +226,8 @@ fn parse_headers(text: &str) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
 /// Substitutes the placeholders in a single pass, JSON-escaping each value when
 /// `json` is set so it is valid inside a string literal. A second pass would also
 /// substitute placeholders contained in the inserted values, such as a node name.
-fn render(template: &str, note: &Note, site: &str, json: bool) -> String {
-    let time = clock(note.time);
+fn render(template: &str, note: &Note, site: &str, zone: Zone, json: bool) -> String {
+    let time = clock(note.time, zone);
     let fields = [
         ("{{event}}", note.event),
         ("{{node}}", note.node.as_str()),
@@ -327,7 +330,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
         // name happens to contain markup.
         Channel::Telegram { token, chat, text } => client()
             .post(format!("https://api.telegram.org/bot{token}/sendMessage"))
-            .json(&json!({"chat_id": chat, "text": render(text, note, &site, false)})),
+            .json(&json!({"chat_id": chat, "text": render(text, note, &site, app.db.hub_zone(), false)})),
         Channel::Webhook { url, headers, body } => {
             // `insert` into one map: `RequestBuilder::header` and `HeaderMap::extend`
             // both append, which would send a configured Content-Type alongside the
@@ -342,7 +345,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
             for (name, value) in headers {
                 map.insert(name, value);
             }
-            client().post(url).headers(map).body(render(body, note, &site, true))
+            client().post(url).headers(map).body(render(body, note, &site, app.db.hub_zone(), true))
         }
     };
     // The URL is stripped from the error: Telegram's carries the bot token and a
@@ -467,35 +470,40 @@ pub fn renewed(app: &App, items: Vec<(&str, String)>) {
     }
 }
 
-/// Once a day from 09:00 hub time, the nodes expiring within the configured
-/// window. The date is stored once sent, so a restart does not repeat it, and
-/// not while no channel is configured, so one configured later that day still
+/// Once a day from 09:00 in the hub's zone, the nodes expiring within the
+/// configured window, each counted on its own billing calendar as `expires_in`
+/// is. The date is stored once sent, so a restart does not repeat it, and not
+/// while no channel is configured, so one configured later that day still
 /// receives the digest.
-pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
+pub fn expiry_digest(app: &App, now: DateTime<impl TimeZone>) -> Result<Option<Note>> {
+    let now = now.with_timezone(&Utc);
     let days = number(app, "notify_expiry");
-    let today = now.date_naive();
+    let hub = app.db.hub_zone();
+    let local = hub.local(now);
+    let today = local.date_naive();
     if days == 0
-        || now.hour() < 9
+        || local.hour() < 9
         || app.db.get("notify_expiry_sent") == Some(today.to_string())
         || channels(app).is_empty()
     {
         return Ok(None);
     }
-    let mut soon: Vec<(NaiveDate, String)> = app
+    let mut soon: Vec<(NaiveDate, i64, String)> = app
         .db
         .nodes()?
         .into_iter()
         .filter_map(|n| {
             let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-            (0..=days).contains(&(date - today).num_days()).then_some((date, n.name))
+            let left = (date - Zone::billing(&n.billing_timezone, &hub).date(now)).num_days();
+            (0..=days).contains(&left).then_some((date, left, n.name))
         })
         .collect();
     soon.sort();
     app.db.set("notify_expiry_sent", &today.to_string())?;
     let items = soon
         .iter()
-        .map(|(date, name)| {
-            let left = match (*date - today).num_days() {
+        .map(|(date, left, name)| {
+            let left = match *left {
                 0 => "今天到期".into(),
                 d => format!("还剩 {d} 天"),
             };
@@ -668,7 +676,7 @@ fn sweep(app: &App, watch: &mut Watch, now: i64, steady: i64) -> Result<Vec<Note
             // a time yet to come and make the outage read as none.
             let last = node.last_seen.min(now);
             app.db.set_down_since(node.id, last)?;
-            down.push((node.name.as_str(), format!("最后上报 {}", clock(last))));
+            down.push((node.name.as_str(), format!("最后上报 {}", clock(last, app.db.hub_zone()))));
         }
     }
     let mut notes: Vec<Note> = [batch("offline", "🔴", "离线", down), batch("online", "🟢", "恢复在线", up)]
@@ -758,10 +766,13 @@ fn site_name(app: &App) -> String {
     setting(app, "site_name").unwrap_or_else(|| "Monitor".into())
 }
 
-/// Hub-local time with its offset: a hub in a container commonly runs on UTC
-/// while its operator reads local time.
-fn clock(ts: i64) -> String {
-    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%m-%d %H:%M %:z").to_string()).unwrap_or_default()
+/// Time in the hub's zone, with its offset: a hub whose zone was never set
+/// commonly runs on UTC while its operator reads local time.
+fn clock(ts: i64, zone: Zone) -> String {
+    Utc.timestamp_opt(ts, 0)
+        .single()
+        .map(|t| zone.local(t).format("%m-%d %H:%M %:z").to_string())
+        .unwrap_or_default()
 }
 
 /// GiB, labelled GB as in the panel.
@@ -774,6 +785,7 @@ mod tests {
     use super::*;
     use crate::agent_ws::Agent;
     use crate::db::{Db, Node, NodePatch, TrafficPatch};
+    use chrono::Local;
 
     fn app() -> App {
         App::for_test(Db::open(":memory:").unwrap())
@@ -805,6 +817,7 @@ mod tests {
             r#"{"t":"{{title}}","m":"{{message}}","n":"{{node}}","s":"{{site}}","x":"{{other}}"}"#,
             &sample(),
             r#"my "hub""#,
+            Zone::System,
             true,
         );
         let parsed: Value = serde_json::from_str(&body).unwrap();
@@ -816,7 +829,7 @@ mod tests {
         assert_eq!(parsed["x"], "{{other}}", "an unknown placeholder is left as written");
         // Telegram's text is not JSON: the same values arrive unescaped.
         assert_eq!(
-            render("[{{site}}] {{node}}\n{{message}}", &sample(), "hub", false),
+            render("[{{site}}] {{node}}\n{{message}}", &sample(), "hub", Zone::System, false),
             "[hub] a\"b\\c\nline\nline"
         );
 
@@ -1014,7 +1027,7 @@ mod tests {
         let mut watch = Watch::default();
         assert!(sweep(&app, &mut watch, now, 0).unwrap().is_empty());
         let notes = sweep(&app, &mut watch, now + 180, 180).unwrap();
-        assert_eq!(notes[0].message, format!("最后上报 {}", clock(now + 180)));
+        assert_eq!(notes[0].message, format!("最后上报 {}", clock(now + 180, Zone::System)));
         connect(&app, a);
         let notes = sweep(&app, &mut watch, now + 2 * 3_600, 7_200).unwrap();
         assert!(notes[0].message.starts_with("离线 1 小时"), "{}", notes[0].message);

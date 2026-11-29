@@ -43,6 +43,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 # connections, and the opt-out of transparent huge pages. Pure Rust on Linux,
 # so the cross-built musl binary gains no C dependency.
 rustix = { version = "1", features = ["process", "net", "thread"] }
+tz-rs = { version = "0.7.3", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 serde_urlencoded = "0.7"

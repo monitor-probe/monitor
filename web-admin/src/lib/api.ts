@@ -47,11 +47,15 @@ export type Node = {
   currency: string
   billing_cycle: string
   expires_at: string | null
-  /** Days left on the hub's calendar; negative once past. */
+  /** Days left on the node's billing calendar; negative once past. */
   expires_in: number | null
   traffic_limit: number
   traffic_mode: string
   traffic_reset_day: number
+  /** Panel only. Seconds from midnight on the reset day, in `billing_timezone`. */
+  traffic_reset_time?: number
+  /** Panel only. The provider's IANA zone, which the reset and the expiry date follow; empty follows the hub's. */
+  billing_timezone?: string
   total_rx: number
   total_tx: number
   month_rx: number

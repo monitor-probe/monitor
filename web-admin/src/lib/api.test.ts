@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import assert from "node:assert/strict"
 import { badIfaceName, behind, byName, changes, configFields, configForm, configOverrides, configSections, configValues, currentIface, fits, GIB, groupsOf, ifaceChoice, ifaceSpec, inGroup, keepOrder, loopbackOrigin, outdatedAgents, provisioningSite, provisionRefusal, shortAddress, trafficCorrection, upload, CHUNK } from "./api.ts"
-import { addMonths } from "./format.ts"
+import { addMonths, clockSeconds, clockTime, hubZoneName, utcOffset } from "./format.ts"
 
 // The same results as the hub's roll-over, which uses chrono's checked_add_months.
 assert.equal(addMonths("2026-11-20", 1), "2026-12-20")
@@ -10,6 +10,20 @@ assert.equal(addMonths("2028-01-31", 1), "2028-02-29")
 assert.equal(addMonths("2026-03-10", 60), "2031-03-10")
 assert.equal(addMonths("2026-12-15", 12), "2027-12-15")
 assert.equal(addMonths("0026-11-20", 1), "0026-12-20")
+// The reset time travels as seconds from midnight; the box shows it to the second.
+assert.equal(clockTime(8 * 3600 + 30 * 60 + 17), "08:30:17")
+assert.equal(clockSeconds("08:30:17"), 30617)
+assert.equal(clockSeconds("23:59"), 86340, "a browser dropping :00 seconds")
+assert.equal(clockSeconds(""), 0)
+// Written as the hub's log line writes them.
+assert.equal(utcOffset(5 * 3600 + 45 * 60), "UTC+05:45")
+assert.equal(utcOffset(-(3 * 3600 + 30 * 60)), "UTC-03:30")
+assert.equal(utcOffset(0), "UTC+00:00")
+// Chrome's ICU name for this browser's zone, offered as the name the hub lists.
+assert.equal(hubZoneName("Asia/Calcutta", ["UTC", "Asia/Colombo", "Asia/Kolkata"]), "Asia/Kolkata")
+assert.equal(hubZoneName("Asia/Shanghai", ["UTC", "Asia/Shanghai"]), "Asia/Shanghai")
+assert.equal(hubZoneName("Europe/Amsterdam", ["UTC", "Europe/Brussels"]), "Europe/Amsterdam", "not listed, kept for the hub to check")
+assert.equal(hubZoneName("", ["UTC"]), "")
 assert.deepEqual(changes({ public: true, price: 5 }, { price: 20 }), { price: 20 })
 assert.deepEqual(changes({ total_rx: "100", month_tx: "2" }, { total_rx: "100", month_tx: "3" }), { month_tx: "3" })
 assert.deepEqual(changes({ expires_at: "2030-01-01" as string | null }, { expires_at: null }), { expires_at: null })
