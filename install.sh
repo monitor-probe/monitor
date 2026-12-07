@@ -430,6 +430,42 @@ ENV
 	[ -z "$IFACE" ] || printf 'MONITOR_IFACE=%s\n' "$IFACE" >>"$STAGE/agent.env"
 )
 
+# Whether this machine holds CAP_SYS_ADMIN, without which systemd cannot apply
+# the unit's seccomp filters under a User=. Installing a seccomp filter after
+# changing uid needs PR_SET_KEEPCAPS and capset(); systemd sets both up, and
+# capset() fails with EPERM when the container left the capability out of its
+# bounding set -- rootless Podman, or LXC without CAP_SYS_ADMIN -- leaving the
+# unit dead at step USER with status 217/USER and "Failed to keep CAP_SYS_ADMIN".
+#
+# Both sets are checked: CapBnd is the ceiling systemd can work within, CapEff
+# is what root holds here now. A unit written without the capability cannot
+# start, while one written without the filters starts with less sandboxing, so
+# anything short of both is treated as absent.
+#
+# CAP_SYS_ADMIN is bit 21, 0x200000: the third hex digit from the left of the
+# low 32 bits, which is all that is read, since POSIX shell arithmetic need not
+# hold a 64-bit mask. The argument is the status file to read: /proc/self/status
+# at install time, a fixture in tests. A missing file or line counts as absent,
+# so a machine whose capabilities cannot be read gets the portable unit.
+has_cap_sys_admin() {
+	cap_status=$1
+	for cap_set in CapBnd CapEff; do
+		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" "$cap_status" 2>/dev/null | tr -d '[:space:]')
+		[ -n "$cap_bits" ] || return 1
+		# Anything but 1-16 hex digits is not a capability mask.
+		case "$cap_bits" in
+		*[!0-9a-fA-F]* | ?????????????????*) return 1 ;;
+		esac
+		# Put back leading zeros, so a short value is tested by the same digit.
+		while [ ${#cap_bits} -lt 8 ]; do cap_bits=0$cap_bits; done
+		# Bit 21 is 0x2 of that digit; hex digits with it set are 2367abef.
+		case "${cap_bits#"${cap_bits%????????}"}" in
+		??[2367abefABEF]?????) ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
 # The service definition is staged beside its final name for the reason the
 # files above are: /etc commonly shares a disk with $ROOT.
 if [ "$INIT" = openrc ]; then
@@ -464,7 +500,8 @@ RC
 else
 	SERVICE_FILE="$UNIT_FILE"
 	SERVICE_NEW=$(mktemp "$UNIT_FILE.install-XXXXXX")
-	cat >"$SERVICE_NEW" <<UNIT
+	{
+		cat <<UNIT
 [Unit]
 Description=monitor agent
 After=network-online.target
@@ -480,13 +517,22 @@ RestartSec=5
 # created, as in an LXC container without nesting, systemd skips ProtectSystem=
 # and the other mount sandboxing for a unit with a static User=, but refuses to
 # start one with DynamicUser= and exits 226/NAMESPACE. DynamicUser= also implied
-# RestrictSUIDSGID=, which is therefore stated below.
+# RestrictSUIDSGID=, which is therefore stated below where systemd can keep it.
+#
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= install
+# seccomp filters after User=, which systemd can do only with CAP_SYS_ADMIN:
+# it sets PR_SET_KEEPCAPS, changes uid, then capset()s the capability back. In
+# an unprivileged container the capability is not in the bounding set, that
+# capset() fails with EPERM, and the unit dies at step USER with status 217/USER
+# and "Failed to keep CAP_SYS_ADMIN". Those directives are written only when it
+# is present. The mount sandboxing below needs none: systemd reports a failed
+# unshare() as ENOANO and runs the unit without it.
 User=monitor-agent
 NoNewPrivileges=yes
+UNIT
+		if has_cap_sys_admin /proc/self/status; then
+			cat <<'UNIT'
 RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 PrivateDevices=yes
 # AF_NETLINK is how getifaddrs(3) obtains this host's own addresses from the
 # kernel; without it the agent reports none. AF_UNIX is what if_nametoindex(3)
@@ -494,11 +540,18 @@ PrivateDevices=yes
 # musl skips that nameserver, and when it is the only one every lookup fails
 # with "Try again".
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+UNIT
+		fi
+		cat <<'UNIT'
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 MemoryMax=64M
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+	} >"$SERVICE_NEW"
 	chmod 0644 "$SERVICE_NEW"
 fi
 

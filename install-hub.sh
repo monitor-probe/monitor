@@ -206,6 +206,43 @@ old_port() {
 	esac
 }
 
+# Whether this machine holds CAP_SYS_ADMIN, without which systemd cannot apply
+# the hub unit's seccomp filters under a User=. Installing a seccomp filter
+# after changing uid needs PR_SET_KEEPCAPS and capset(); systemd sets both up,
+# and capset() fails with EPERM when the container left the capability out of
+# its bounding set -- rootless Podman, or LXC without CAP_SYS_ADMIN -- leaving
+# the unit dead at step USER with status 217/USER and "Failed to keep
+# CAP_SYS_ADMIN".
+#
+# Both sets are checked: CapBnd is the ceiling systemd can work within, CapEff
+# is what root holds here now. A unit written without the capability cannot
+# start, while one written without the filters starts with less sandboxing, so
+# anything short of both is treated as absent.
+#
+# CAP_SYS_ADMIN is bit 21, 0x200000: the third hex digit from the left of the
+# low 32 bits, which is all that is read, since POSIX shell arithmetic need not
+# hold a 64-bit mask. The argument is the status file to read: /proc/self/status
+# at install time, a fixture in tests. A missing file or line counts as absent,
+# so a machine whose capabilities cannot be read gets the portable unit.
+has_cap_sys_admin() {
+	cap_status=$1
+	for cap_set in CapBnd CapEff; do
+		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" "$cap_status" 2>/dev/null | tr -d '[:space:]')
+		[ -n "$cap_bits" ] || return 1
+		# Anything but 1-16 hex digits is not a capability mask.
+		case "$cap_bits" in
+		*[!0-9a-fA-F]* | ?????????????????*) return 1 ;;
+		esac
+		# Put back leading zeros, so a short value is tested by the same digit.
+		while [ ${#cap_bits} -lt 8 ]; do cap_bits=0$cap_bits; done
+		# Bit 21 is 0x2 of that digit; hex digits with it set are 2367abef.
+		case "${cap_bits#"${cap_bits%????????}"}" in
+		??[2367abefABEF]?????) ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
 # ---- install ----
 install_hub() {
 	case "$(uname -m)" in
@@ -325,7 +362,8 @@ install_hub() {
 	args="--listen 127.0.0.1:$PORT --db $DATA/monitor.db"
 	[ -z "$SITE" ] || args="$args --site $SITE"
 	unit_new="$(mktemp "$UNIT.install-XXXXXX")"
-	cat >"$unit_new" <<UNIT
+	{
+		cat <<UNIT
 [Unit]
 Description=monitor hub
 After=network-online.target
@@ -338,24 +376,40 @@ Restart=always
 RestartSec=5
 # The database and the themes/ directory beside it live in data/, which is the
 # only path this service may write to, excluding even the binary above it.
+#
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= install
+# seccomp filters after User=, which systemd can do only with CAP_SYS_ADMIN:
+# it sets PR_SET_KEEPCAPS, changes uid, then capset()s the capability back. An
+# unprivileged container without it fails that capset() with EPERM and the unit
+# dies at step USER with status 217/USER and "Failed to keep CAP_SYS_ADMIN", so
+# those directives are written only when it is present. The mount sandboxing
+# below needs none: systemd reports a failed unshare() as ENOANO and runs the
+# unit without it.
 User=$USER_NAME
 WorkingDirectory=$ROOT
 ReadWritePaths=$DATA
 NoNewPrivileges=yes
+UNIT
+		if has_cap_sys_admin /proc/self/status; then
+			cat <<'UNIT'
 RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 PrivateDevices=yes
 # AF_UNIX is what if_nametoindex(3) opens to read a nameserver such as
 # fe80::1%wlan0 in resolv.conf; without it musl skips that nameserver, and when
 # it is the only one every lookup fails with "Try again".
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UNIT
+		fi
+		cat <<'UNIT'
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+	} >"$unit_new"
 	chmod 0644 "$unit_new"
 
 	# Keep the old binary until the new one has proved it starts: a failed upgrade
