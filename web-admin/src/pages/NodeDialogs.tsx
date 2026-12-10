@@ -272,6 +272,7 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
     const patch = changes(node, {
       name: form.name.trim(),
       public: form.public,
+      domain_public: !!form.domain_public,
       remark: form.remark,
       public_remark: (form.public_remark ?? "").trim(),
       group: (form.group ?? "").trim(),
@@ -409,6 +410,9 @@ export function NodeForm({ node, nodes, onClose, onSaved }: {
                 <div className="grid gap-3 sm:grid-cols-2">
                   <OptionRow title="公开显示" hint="关闭后只在管理后台可见" toggle>
                     <Switch checked={form.public} onCheckedChange={(v) => set("public", v)} />
+                  </OptionRow>
+                  <OptionRow title="公开上报域名" hint="状态页访问者可看到 Agent 使用的域名" toggle>
+                    <Switch checked={!!form.domain_public} onCheckedChange={(v) => set("domain_public", v)} />
                   </OptionRow>
                   <OptionRow title="离线通知" hint="掉线超过宽限期、恢复时各推一条" toggle>
                     <Switch checked={!!form.notify} onCheckedChange={(v) => set("notify", v)} />

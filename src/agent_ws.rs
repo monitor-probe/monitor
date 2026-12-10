@@ -13,6 +13,7 @@ use anyhow::Result;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::http::uri::Authority;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,9 @@ pub struct Agent {
     /// When this session's first and latest reports arrived, and how many came
     /// after the first. See [`Agent::interval`].
     reports: Option<(Instant, Instant, u32)>,
+    /// The latest interval already stored in the database, avoiding a write
+    /// when the average has not changed.
+    stored_interval: Option<u64>,
 }
 
 impl Agent {
@@ -123,6 +127,7 @@ impl Agent {
             mark: None,
             minute: Minute::default(),
             reports: None,
+            stored_interval: None,
         }
     }
 
@@ -558,10 +563,11 @@ pub async fn handler(
         Err(refusal) => return crate::api::answer(StatusCode::UNAUTHORIZED, refusal),
     };
     let ip = node_ip(&app, &headers, peer.ip()).to_string();
+    let report_domain = domain_from_host(&headers);
 
     upgrade.read_buffer_size(crate::api::SOCKET_BUFFER).max_message_size(crate::api::MAX_FRAME).on_upgrade(
         move |socket| async move {
-            if let Err(e) = serve(app, node_id, &token, ip, socket).await {
+            if let Err(e) = serve(app, node_id, &token, ip, report_domain, socket).await {
                 debug!("node {node_id} disconnected: {e:#}");
             }
         },
@@ -605,7 +611,35 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ").filter(|t| !t.is_empty())
 }
 
-async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: WebSocket) -> Result<()> {
+/// The DNS name in an agent's Host header, without its port. IP literals are
+/// not domains and are left out, as are malformed or non-ASCII names.
+fn domain_from_host(headers: &HeaderMap) -> Option<String> {
+    let host = headers.get("host")?.to_str().ok()?;
+    let authority = host.parse::<Authority>().ok()?;
+    let host = authority.host();
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let domain = host.to_ascii_lowercase();
+    let valid = domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then_some(domain)
+}
+
+async fn serve(
+    app: Shared,
+    node_id: i64,
+    token: &str,
+    ip: String,
+    report_domain: Option<String>,
+    mut socket: WebSocket,
+) -> Result<()> {
     // One slot: a resend already queued reads the list as it is when it runs.
     let (tx, mut rx) = mpsc::channel::<()>(1);
     // Online from the handshake rather than the first report: a panel reporting
@@ -614,6 +648,11 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
     let Some(tag) = tokio::task::block_in_place(|| enlist(&app, node_id, token, tx)) else {
         return Ok(());
     };
+    if let Some(domain) = report_domain {
+        if let Err(e) = tokio::task::block_in_place(|| app.db.set_report_domain(node_id, &domain)) {
+            warn!("node {node_id}: storing its report domain failed: {e:#}");
+        }
+    }
     info!("node {node_id} connected from {ip}");
 
     let mut session = Session::default();
@@ -652,6 +691,7 @@ async fn serve(app: Shared, node_id: i64, token: &str, ip: String, mut socket: W
                     if quiet > SILENCE {
                         break Err(anyhow::anyhow!("silent for {}s", quiet.as_secs()));
                     }
+
                     if let Some(facts) = session.held_hello_due(Instant::now()) {
                         match tokio::task::block_in_place(|| save_facts(&app, node_id, &ip, &facts)) {
                             Ok(Some(source)) => owed = Some(source),
@@ -1173,6 +1213,8 @@ fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<
         Some((first, _, n)) => (first, arrival.tick, n + 1),
         None => (arrival.tick, arrival.tick, 0),
     });
+    let interval = entry.interval();
+    let store_interval = interval != entry.stored_interval;
     entry.minute.add(&metrics);
 
     // The stored row summarises the interval since the previous row rather than
@@ -1216,6 +1258,14 @@ fn report(app: &App, node_id: i64, metrics: Report, arrival: Arrival) -> Result<
     }
     if let Some(seen) = &seen {
         blocking(|| app.db.touch_seen(node_id, arrival.at.timestamp(), seen))?;
+    }
+    if store_interval {
+        if let Some(seconds) = interval {
+            blocking(|| app.db.set_report_interval(node_id, seconds))?;
+            if let Some(entry) = app.agents.write().unwrap_or_else(|e| e.into_inner()).get_mut(&node_id) {
+                entry.stored_interval = interval;
+            }
+        }
     }
     Ok(())
 }
@@ -1314,6 +1364,21 @@ mod tests {
         for refused in [HeaderMap::new(), with("Bearer nope"), with("Basic abc")] {
             assert!(authenticate(&app, &refused).is_err());
         }
+    }
+
+    #[test]
+    fn a_host_header_yields_only_a_valid_domain() {
+        let host = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", value.parse().unwrap());
+            domain_from_host(&headers)
+        };
+        assert_eq!(host("Hub.Example.com:8443"), Some("hub.example.com".into()));
+        assert_eq!(host("hub.example.com"), Some("hub.example.com".into()));
+        assert_eq!(host("127.0.0.1:28080"), None);
+        assert_eq!(host("[::1]:28080"), None);
+        assert_eq!(host("bad_name.example.com"), None);
+        assert_eq!(host(""), None);
     }
 
     /// A reissue or a delete that lands between the handshake's token check and
@@ -1632,10 +1697,12 @@ mod tests {
         let report = report_json("boot-a", 0, 0);
         dispatch(&app, id, "ip", &report, &mut session, at_ms(0)).unwrap();
         assert_eq!(interval(&app), None, "one report has no spacing");
+        assert_eq!(app.db.node(id).unwrap().unwrap().report_interval, 0);
         for ms in [5_000, 10_000, 17_900, 20_000, 25_000] {
             dispatch(&app, id, "ip", &report, &mut session, at_ms(ms)).unwrap();
         }
         assert_eq!(interval(&app), Some(5), "a report held up for 2.9 s does not make it 8");
+        assert_eq!(app.db.node(id).unwrap().unwrap().report_interval, 5);
     }
 
     /// A history row describes the minute preceding it rather than the instant it

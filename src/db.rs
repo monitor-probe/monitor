@@ -100,7 +100,11 @@ CREATE TABLE IF NOT EXISTS node (
   -- follows the hub's zone.
   traffic_reset_time INTEGER NOT NULL DEFAULT 0,
   billing_timezone TEXT NOT NULL DEFAULT '',
-  hostname TEXT NOT NULL DEFAULT '', os TEXT NOT NULL DEFAULT '',
+  hostname TEXT NOT NULL DEFAULT '',
+  report_domain TEXT NOT NULL DEFAULT '',
+  domain_public INTEGER NOT NULL DEFAULT 0,
+  report_interval INTEGER NOT NULL DEFAULT 0,
+  os TEXT NOT NULL DEFAULT '',
   kernel   TEXT NOT NULL DEFAULT '', arch TEXT NOT NULL DEFAULT '',
   virt     TEXT NOT NULL DEFAULT '', cpu_name TEXT NOT NULL DEFAULT '',
   cpu_cores INTEGER NOT NULL DEFAULT 0, mem_total INTEGER NOT NULL DEFAULT 0,
@@ -260,7 +264,7 @@ CREATE TABLE IF NOT EXISTS session (
 /// cannot: `open` runs `SCHEMA` before migrating, and on an older file the
 /// column is not there yet. `an_upgraded_release_matches_a_fresh_database`
 /// holds every migration to these rules, starting from v1.0.0's schema.
-const SCHEMA_VERSION: i64 = 15;
+const SCHEMA_VERSION: i64 = 16;
 
 /// Adds a column older databases lack. A duplicate column indicates the
 /// migration has already run; every other error must propagate.
@@ -446,6 +450,12 @@ fn migrate_to_15(conn: &Connection) -> Result<()> {
     add_column(conn, "node", "traffic_base INTEGER NOT NULL DEFAULT 1024")
 }
 
+fn migrate_to_16(conn: &Connection) -> Result<()> {
+    add_column(conn, "node", "report_domain TEXT NOT NULL DEFAULT ''")?;
+    add_column(conn, "node", "domain_public INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "node", "report_interval INTEGER NOT NULL DEFAULT 0")
+}
+
 /// Brings a database already in service up to `SCHEMA_VERSION` and stamps it.
 /// `from` is its current version, so a fresh file passes `SCHEMA_VERSION` and
 /// receives only the stamp.
@@ -503,6 +513,9 @@ fn migrate(conn: &Connection, from: i64) -> Result<()> {
     }
     if from < 15 {
         migrate_to_15(&tx)?;
+    }
+    if from < 16 {
+        migrate_to_16(&tx)?;
     }
     tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
     tx.commit()?;
@@ -571,6 +584,17 @@ pub struct Node {
     pub billing_timezone: String,
     #[serde(default)]
     pub hostname: String,
+    /// The domain in the Host header of the agent's latest WebSocket session.
+    /// It is kept after the node goes offline and is never edited in the panel.
+    #[serde(default)]
+    pub report_domain: String,
+    /// Whether the status page may show `report_domain`. The panel always sees it.
+    #[serde(default)]
+    pub domain_public: bool,
+    /// The latest average report interval in seconds. Zero until two reports
+    /// have arrived; kept after the node goes offline.
+    #[serde(default)]
+    pub report_interval: u64,
     #[serde(default)]
     pub os: String,
     #[serde(default)]
@@ -656,6 +680,7 @@ pub struct NodePatch {
     pub expires_at: Option<Option<String>>,
     pub remark: Option<String>,
     pub public_remark: Option<String>,
+    pub domain_public: Option<bool>,
     pub traffic_limit: Option<i64>,
     pub traffic_base: Option<u32>,
     pub traffic_mode: Option<String>,
@@ -1431,7 +1456,8 @@ impl Db {
                                  public_remark=COALESCE(?18,public_remark),
                                  traffic_reset_time=COALESCE(?19,traffic_reset_time),
                                  billing_timezone=COALESCE(?20,billing_timezone),
-                                 traffic_base=COALESCE(?21,traffic_base)
+                                 traffic_base=COALESCE(?21,traffic_base),
+                                 domain_public=COALESCE(?22,domain_public)
                  WHERE id=?1",
             )?;
             for id in ids {
@@ -1456,7 +1482,8 @@ impl Db {
                     n.public_remark,
                     n.traffic_reset_time,
                     n.billing_timezone,
-                    n.traffic_base
+                    n.traffic_base,
+                    n.domain_public
                 ])?;
                 // Dropping the transaction uncommitted rolls back the nodes
                 // already updated.
@@ -1615,6 +1642,26 @@ impl Db {
         // Unchanged is not written: a reconnecting agent, or a token holder
         // repeating the request, would otherwise cost a write transaction each.
         self.conn().execute("UPDATE node SET ip_other=?2 WHERE id=?1 AND ip_other<>?2", params![id, ip])?;
+        Ok(())
+    }
+
+    /// Records the domain the agent used to open its latest WebSocket session.
+    /// A valid domain replaces the old one; an absent or malformed Host leaves
+    /// the last one intact.
+    pub fn set_report_domain(&self, id: i64, domain: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE node SET report_domain=?2 WHERE id=?1 AND report_domain<>?2",
+            params![id, domain],
+        )?;
+        Ok(())
+    }
+
+    /// Stores the latest average report interval, if it has changed.
+    pub fn set_report_interval(&self, id: i64, seconds: u64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE node SET report_interval=?2 WHERE id=?1 AND report_interval<>?2",
+            params![id, seconds as i64],
+        )?;
         Ok(())
     }
 
@@ -3058,7 +3105,7 @@ fn put_setting(conn: &Connection, key: &str, value: &str) -> Result<()> {
 /// Every read of the node list -- the public page, the live push, each sweep --
 /// maps all rows.
 const NODE_COLUMNS: &str = "id, name, public, sort, price, currency, billing_cycle, expires_at, remark, \
-     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, os, kernel, arch, virt, cpu_name, \
+     public_remark, traffic_limit, traffic_base, traffic_mode, traffic_reset_day, traffic_reset_time, billing_timezone, hostname, report_domain, domain_public, report_interval, os, kernel, arch, virt, cpu_name, \
      cpu_cores, mem_total, swap_total, disk_total, agent_version, ip, ip_other, ipv4, ipv6, country, country_pin, \
      group_name, ipv4_pin, ipv6_pin, last_seen, notify, down_since, token";
 
@@ -3088,6 +3135,9 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
         traffic_reset_time: n() as u32,
         billing_timezone: s(),
         hostname: s(),
+        report_domain: s(),
+        domain_public: n() != 0,
+        report_interval: n() as u64,
         os: s(),
         kernel: s(),
         arch: s(),
@@ -3196,8 +3246,11 @@ mod tests {
                 }
             }
             // The one value other than the default that it reads back as itself.
-            conn.execute("UPDATE node SET public = 0, notify = 1, traffic_base = 1000 WHERE id = ?1", [id])
-                .unwrap();
+            conn.execute(
+                "UPDATE node SET public = 0, notify = 1, traffic_base = 1000, domain_public = 1 WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
         }
         let n = db.node(id).unwrap().unwrap();
         let text = [
@@ -3209,6 +3262,7 @@ mod tests {
             (&n.traffic_mode, "traffic_mode"),
             (&n.billing_timezone, "billing_timezone"),
             (&n.hostname, "hostname"),
+            (&n.report_domain, "report_domain"),
             (&n.os, "os"),
             (&n.kernel, "kernel"),
             (&n.arch, "arch"),
@@ -3242,19 +3296,27 @@ mod tests {
             (n.disk_total, "disk_total"),
             (n.last_seen, "last_seen"),
             (n.down_since, "down_since"),
+            (n.report_interval as i64, "report_interval"),
         ];
         checked.extend(numbers.iter().map(|t| t.1));
         for (got, want) in numbers {
             assert_eq!(got, at(want), "{want}");
         }
-        checked.extend(["id", "public", "notify", "expires_at", "traffic_base"]);
+        checked.extend(["id", "public", "notify", "expires_at", "traffic_base", "domain_public"]);
         checked.sort_unstable();
         let mut all = cols.clone();
         all.sort_unstable();
         assert_eq!(checked, all, "every column of NODE_COLUMNS is checked");
         assert_eq!(
-            (n.id, n.public, n.notify, n.expires_at.as_deref(), n.traffic_base),
-            (id, false, true, Some("expires_at"), 1000)
+            (
+                n.id,
+                n.public,
+                n.notify,
+                n.expires_at.as_deref(),
+                n.traffic_base,
+                n.domain_public,
+            ),
+            (id, false, true, Some("expires_at"), 1000, true)
         );
     }
 

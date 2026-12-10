@@ -232,6 +232,8 @@ struct NodeView<'a> {
     day_rx: i64,
     day_tx: i64,
     disk_total: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domain_public: Option<bool>,
     expires_at: Option<&'a str>,
     expires_in: Option<i64>,
     group: &'a str,
@@ -273,6 +275,8 @@ struct NodeView<'a> {
     public_remark: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     remark: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_domain: Option<&'a str>,
     sort: i64,
     swap_total: i64,
     total_rx: i64,
@@ -367,6 +371,10 @@ fn node_view<'a>(
     // Address and private notes never leave the panel. The token is not here at
     // all: the panel reads it from `node_token` as it shows the install command.
     let private = |value: &'a str| full.then_some(value);
+    let interval = current
+        .and_then(Agent::interval)
+        .or_else(|| current.is_none().then_some(node.report_interval).filter(|seconds| *seconds > 0));
+    let interval = if full { Some(interval) } else { interval.map(Some) };
     let held = (node.ipv4.as_str(), node.ipv6.as_str());
     let (pin4, pin6) = (node.ipv4_pin.as_str(), node.ipv6_pin.as_str());
     let exits = [node.ip.as_str(), node.ip_other.as_str()];
@@ -405,6 +413,7 @@ fn node_view<'a>(
         day_rx: traffic.day_rx,
         day_tx: traffic.day_tx,
         disk_total: live("disk_total", node.disk_total),
+        domain_public: full.then_some(node.domain_public),
         expires_at: node.expires_at.as_deref(),
         // Counted on the node's billing calendar, the one renewal follows. A page
         // counting on the visitor's clock would, with the provider on UTC and the
@@ -420,7 +429,7 @@ fn node_view<'a>(
         group: &node.group,
         hostname: private(&node.hostname),
         id: node.id,
-        interval: full.then(|| current.and_then(Agent::interval)),
+        interval,
         ip: private(&node.ip),
         ipv4: private(&node.ipv4),
         ipv4_auto: auto(("", pin6), false),
@@ -450,6 +459,13 @@ fn node_view<'a>(
         // Written by the operator for visitors, unlike `remark`.
         public_remark: &node.public_remark,
         remark: private(&node.remark),
+        report_domain: if full {
+            (!node.report_domain.is_empty()).then_some(node.report_domain.as_str())
+        } else if node.domain_public {
+            (!node.report_domain.is_empty()).then_some(node.report_domain.as_str())
+        } else {
+            None
+        },
         sort: node.sort,
         swap_total: live("swap_total", node.swap_total),
         total_rx: traffic.total_rx,
@@ -3323,7 +3339,9 @@ mod tests {
         assert_eq!(public.len(), 1, "a node marked private must not be listed");
         assert_eq!(public[0]["name"], "open");
         // Disclosing the token would let any visitor impersonate the node.
-        for hidden in ["ip", "addresses", "ipv4_auto", "ipv6_auto", "remark", "hostname", "token", "interval"]
+        for hidden in [
+            "ip", "addresses", "ipv4_auto", "ipv6_auto", "remark", "hostname", "report_domain", "token", "interval",
+        ]
         {
             assert!(public[0].get(hidden).is_none(), "{hidden} must not be public");
         }
@@ -3339,6 +3357,11 @@ mod tests {
         }
         assert_eq!(public[0]["metrics"]["cpu"], 1.0, "the rest of the report still goes out");
         assert!(public[0]["metrics"].get("iface").is_none(), "the interface list is the panel's");
+        app.db.set_report_interval(open, 5).unwrap();
+        assert!(
+            visible_nodes(&app, false).unwrap()[0].get("interval").is_none(),
+            "a connected node has no interval until two reports have arrived"
+        );
 
         let admin = visible_nodes(&app, true).unwrap();
         assert_eq!(admin.len(), 2);
@@ -3358,6 +3381,18 @@ mod tests {
             assert_eq!(view["metrics"]["total_rx"], view["total_rx"]);
             assert_eq!(view["metrics"]["month_tx"], view["month_tx"]);
         }
+
+        app.db.set_report_domain(open, "hub.example.com").unwrap();
+        assert!(visible_nodes(&app, false).unwrap()[0].get("report_domain").is_none());
+        app.db
+            .update_node(open, &NodePatch { domain_public: Some(true), ..Default::default() })
+            .unwrap();
+        assert_eq!(visible_nodes(&app, false).unwrap()[0]["report_domain"], "hub.example.com");
+        assert_eq!(visible_nodes(&app, true).unwrap()[0]["domain_public"], true);
+
+        app.agents.write().unwrap().remove(&open);
+        assert_eq!(visible_nodes(&app, false).unwrap()[0]["interval"], 5);
+        assert_eq!(visible_nodes(&app, true).unwrap()[0]["interval"], 5);
     }
 
     /// The panel splits `iface` as text; anything else reaching it would break
@@ -3947,6 +3982,7 @@ mod tests {
         let app = app();
         let id = node(&app, "n", true);
         let _held = connect(&app, id, full_report());
+        app.db.set_report_domain(id, "hub.example.com").unwrap();
         let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         let public = [
             "agent_version",
@@ -3993,6 +4029,7 @@ mod tests {
             "billing_timezone",
             "country_auto",
             "country_pin",
+            "domain_public",
             "hostname",
             "interval",
             "ip",
@@ -4004,6 +4041,7 @@ mod tests {
             "ipv6_pin",
             "notify",
             "remark",
+            "report_domain",
             "traffic_reset_time",
         ];
         let view = &visible_nodes(&app, false).unwrap()[0];

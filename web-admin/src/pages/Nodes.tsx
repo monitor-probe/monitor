@@ -100,6 +100,7 @@ type RowProps = {
   country: string
   countryPin: boolean
   group: string
+  reportDomain: string
   addresses: NonNullable<Node["addresses"]>
   online: boolean
   isPublic: boolean
@@ -159,6 +160,11 @@ const NodeRow = memo(
                 )}
               </div>
               {p.group && <div className="text-xs text-balance text-muted-foreground">{p.group}</div>}
+              {p.reportDomain && (
+                <div className="text-xs text-balance text-muted-foreground" title={`上报域名：${p.reportDomain}`}>
+                  上报域名：{p.reportDomain}
+                </div>
+              )}
             </div>
           </div>
         </TableCell>
@@ -449,6 +455,7 @@ export function Nodes({ nodes, refresh, site, refusal }: { nodes: Node[]; refres
                   country={n.country}
                   countryPin={!!n.country_pin}
                   group={n.group ?? ""}
+                  reportDomain={n.report_domain ?? ""}
                   addresses={n.addresses ?? []}
                   online={n.online}
                   isPublic={n.public}

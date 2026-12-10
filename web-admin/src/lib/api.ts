@@ -88,6 +88,10 @@ export type Node = {
   ipv6_auto?: string
   /** Panel only. The agent's reporting interval in seconds, read from its reports; null until two have arrived. */
   interval?: number | null
+  /** Panel only. The domain in the Host header of the agent's latest WebSocket session. */
+  report_domain?: string
+  /** Panel only. Whether the public status page may show `report_domain`. */
+  domain_public?: boolean
   remark?: string
   /** Set by hand and public. Absent from a hub predating it. */
   public_remark?: string
