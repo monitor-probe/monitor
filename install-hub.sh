@@ -212,9 +212,9 @@ old_port() {
 # with 217/USER and "Failed to keep CAP_SYS_ADMIN". PID 1 is read rather than
 # this shell, whose sets may hold more (entered with nsenter) or less (run from
 # a restricted service) than systemd's. Both CapBnd and CapEff must carry bit
-# 21, 0x200000; only the low 32 bits are read, as shell arithmetic need not be
-# 64-bit. An unreadable status counts as absent: the unit then starts with
-# less sandboxing instead of not starting.
+# 21, 0x200000, which lies in the low 32 bits, so only their last eight hex
+# digits are matched. An unreadable status counts as absent: the unit then
+# starts with less sandboxing instead of not starting.
 has_cap_sys_admin() {
 	for cap_set in CapBnd CapEff; do
 		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" /proc/1/status 2>/dev/null | tr -d '[:space:]')
@@ -354,7 +354,7 @@ install_hub() {
 	if has_cap_sys_admin; then
 		SECCOMP=1
 	else
-		warn "systemd 没有 CAP_SYS_ADMIN（无特权容器），服务单元不写 RestrictSUIDSGID=、PrivateDevices=、RestrictAddressFamilies="
+		warn "/proc/1/status 显示 systemd 没有 CAP_SYS_ADMIN，或读不到；服务单元不写 RestrictSUIDSGID=、PrivateDevices=、RestrictAddressFamilies="
 	fi
 	unit_new="$(mktemp "$UNIT.install-XXXXXX")"
 	{
@@ -372,10 +372,11 @@ RestartSec=5
 # The database and the themes/ directory beside it live in data/, which is the
 # only path this service may write to, excluding even the binary above it.
 #
-# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= are seccomp
-# filters, written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin).
-# The mount sandboxing below needs no capability: where unshare() fails,
-# systemd runs the unit without it.
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= each install
+# a seccomp filter (PrivateDevices= also mounts a private /dev), so they are
+# written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin). The mount
+# sandboxing below needs no capability: where unshare() fails, systemd runs the
+# unit without it.
 User=$USER_NAME
 WorkingDirectory=$ROOT
 ReadWritePaths=$DATA

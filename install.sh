@@ -436,9 +436,9 @@ ENV
 # with 217/USER and "Failed to keep CAP_SYS_ADMIN". PID 1 is read rather than
 # this shell, whose sets may hold more (entered with nsenter) or less (run from
 # a restricted service) than systemd's. Both CapBnd and CapEff must carry bit
-# 21, 0x200000; only the low 32 bits are read, as shell arithmetic need not be
-# 64-bit. An unreadable status counts as absent: the unit then starts with
-# less sandboxing instead of not starting.
+# 21, 0x200000, which lies in the low 32 bits, so only their last eight hex
+# digits are matched. An unreadable status counts as absent: the unit then
+# starts with less sandboxing instead of not starting.
 has_cap_sys_admin() {
 	for cap_set in CapBnd CapEff; do
 		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" /proc/1/status 2>/dev/null | tr -d '[:space:]')
@@ -493,7 +493,7 @@ else
 	if has_cap_sys_admin; then
 		SECCOMP=1
 	else
-		echo "warning: systemd here lacks CAP_SYS_ADMIN; the unit leaves out RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies=" >&2
+		echo "warning: /proc/1/status shows no CAP_SYS_ADMIN for systemd, or could not be read; the unit leaves out RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies=" >&2
 	fi
 	SERVICE_NEW=$(mktemp "$UNIT_FILE.install-XXXXXX")
 	{
@@ -513,12 +513,13 @@ RestartSec=5
 # created, as in an LXC container without nesting, systemd skips ProtectSystem=
 # and the other mount sandboxing for a unit with a static User=, but refuses to
 # start one with DynamicUser= and exits 226/NAMESPACE. DynamicUser= also implied
-# RestrictSUIDSGID=, which is therefore stated below.
+# RestrictSUIDSGID=, which is therefore stated below where systemd can apply it.
 #
-# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= are seccomp
-# filters, written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin).
-# The mount sandboxing below needs no capability: where unshare() fails,
-# systemd runs the unit without it.
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= each install
+# a seccomp filter (PrivateDevices= also mounts a private /dev), so they are
+# written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin). The mount
+# sandboxing below needs no capability: where unshare() fails, systemd runs the
+# unit without it.
 User=monitor-agent
 NoNewPrivileges=yes
 UNIT
