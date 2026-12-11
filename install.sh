@@ -430,35 +430,25 @@ ENV
 	[ -z "$IFACE" ] || printf 'MONITOR_IFACE=%s\n' "$IFACE" >>"$STAGE/agent.env"
 )
 
-# Whether this machine holds CAP_SYS_ADMIN, without which systemd cannot apply
-# the unit's seccomp filters under a User=. Installing a seccomp filter after
-# changing uid needs PR_SET_KEEPCAPS and capset(); systemd sets both up, and
-# capset() fails with EPERM when the container left the capability out of its
-# bounding set -- rootless Podman, or LXC without CAP_SYS_ADMIN -- leaving the
-# unit dead at step USER with status 217/USER and "Failed to keep CAP_SYS_ADMIN".
-#
-# Both sets are checked: CapBnd is the ceiling systemd can work within, CapEff
-# is what root holds here now. A unit written without the capability cannot
-# start, while one written without the filters starts with less sandboxing, so
-# anything short of both is treated as absent.
-#
-# CAP_SYS_ADMIN is bit 21, 0x200000: the third hex digit from the left of the
-# low 32 bits, which is all that is read, since POSIX shell arithmetic need not
-# hold a 64-bit mask. The argument is the status file to read: /proc/self/status
-# at install time, a fixture in tests. A missing file or line counts as absent,
-# so a machine whose capabilities cannot be read gets the portable unit.
+# Whether systemd holds CAP_SYS_ADMIN, which installing the unit's seccomp
+# filters under User= requires: a container that left the capability out of
+# its bounding set (rootless Podman, LXC without it) fails the unit at step USER
+# with 217/USER and "Failed to keep CAP_SYS_ADMIN". PID 1 is read rather than
+# this shell, whose sets may hold more (entered with nsenter) or less (run from
+# a restricted service) than systemd's. Both CapBnd and CapEff must carry bit
+# 21, 0x200000; only the low 32 bits are read, as shell arithmetic need not be
+# 64-bit. An unreadable status counts as absent: the unit then starts with
+# less sandboxing instead of not starting.
 has_cap_sys_admin() {
-	cap_status=$1
 	for cap_set in CapBnd CapEff; do
-		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" "$cap_status" 2>/dev/null | tr -d '[:space:]')
+		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" /proc/1/status 2>/dev/null | tr -d '[:space:]')
 		[ -n "$cap_bits" ] || return 1
 		# Anything but 1-16 hex digits is not a capability mask.
 		case "$cap_bits" in
 		*[!0-9a-fA-F]* | ?????????????????*) return 1 ;;
 		esac
-		# Put back leading zeros, so a short value is tested by the same digit.
 		while [ ${#cap_bits} -lt 8 ]; do cap_bits=0$cap_bits; done
-		# Bit 21 is 0x2 of that digit; hex digits with it set are 2367abef.
+		# Bit 21 is 0x2 of the third digit of the low eight; 2367abef carry it.
 		case "${cap_bits#"${cap_bits%????????}"}" in
 		??[2367abefABEF]?????) ;;
 		*) return 1 ;;
@@ -499,6 +489,12 @@ start_pre() {
 RC
 else
 	SERVICE_FILE="$UNIT_FILE"
+	SECCOMP=""
+	if has_cap_sys_admin; then
+		SECCOMP=1
+	else
+		echo "warning: systemd here lacks CAP_SYS_ADMIN; the unit leaves out RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies=" >&2
+	fi
 	SERVICE_NEW=$(mktemp "$UNIT_FILE.install-XXXXXX")
 	{
 		cat <<UNIT
@@ -517,20 +513,16 @@ RestartSec=5
 # created, as in an LXC container without nesting, systemd skips ProtectSystem=
 # and the other mount sandboxing for a unit with a static User=, but refuses to
 # start one with DynamicUser= and exits 226/NAMESPACE. DynamicUser= also implied
-# RestrictSUIDSGID=, which is therefore stated below where systemd can keep it.
+# RestrictSUIDSGID=, which is therefore stated below.
 #
-# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= install
-# seccomp filters after User=, which systemd can do only with CAP_SYS_ADMIN:
-# it sets PR_SET_KEEPCAPS, changes uid, then capset()s the capability back. In
-# an unprivileged container the capability is not in the bounding set, that
-# capset() fails with EPERM, and the unit dies at step USER with status 217/USER
-# and "Failed to keep CAP_SYS_ADMIN". Those directives are written only when it
-# is present. The mount sandboxing below needs none: systemd reports a failed
-# unshare() as ENOANO and runs the unit without it.
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= are seccomp
+# filters, written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin).
+# The mount sandboxing below needs no capability: where unshare() fails,
+# systemd runs the unit without it.
 User=monitor-agent
 NoNewPrivileges=yes
 UNIT
-		if has_cap_sys_admin /proc/self/status; then
+		if [ -n "$SECCOMP" ]; then
 			cat <<'UNIT'
 RestrictSUIDSGID=yes
 PrivateDevices=yes
