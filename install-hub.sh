@@ -206,6 +206,32 @@ old_port() {
 	esac
 }
 
+# Whether systemd holds CAP_SYS_ADMIN, which installing the unit's seccomp
+# filters under User= requires: a container that left the capability out of
+# its bounding set (rootless Podman, LXC without it) fails the unit at step USER
+# with 217/USER and "Failed to keep CAP_SYS_ADMIN". PID 1 is read rather than
+# this shell, whose sets may hold more (entered with nsenter) or less (run from
+# a restricted service) than systemd's. Both CapBnd and CapEff must carry bit
+# 21, 0x200000, which lies in the low 32 bits, so only their last eight hex
+# digits are matched. An unreadable status counts as absent: the unit then
+# starts with less sandboxing instead of not starting.
+has_cap_sys_admin() {
+	for cap_set in CapBnd CapEff; do
+		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" /proc/1/status 2>/dev/null | tr -d '[:space:]')
+		[ -n "$cap_bits" ] || return 1
+		# Anything but 1-16 hex digits is not a capability mask.
+		case "$cap_bits" in
+		*[!0-9a-fA-F]* | ?????????????????*) return 1 ;;
+		esac
+		while [ ${#cap_bits} -lt 8 ]; do cap_bits=0$cap_bits; done
+		# Bit 21 is 0x2 of the third digit of the low eight; 2367abef carry it.
+		case "${cap_bits#"${cap_bits%????????}"}" in
+		??[2367abefABEF]?????) ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
 # ---- install ----
 install_hub() {
 	case "$(uname -m)" in
@@ -324,8 +350,15 @@ install_hub() {
 	# every proxy's default upstream; the hub binds one address, not both.
 	args="--listen 127.0.0.1:$PORT --db $DATA/monitor.db"
 	[ -z "$SITE" ] || args="$args --site $SITE"
+	SECCOMP=""
+	if has_cap_sys_admin; then
+		SECCOMP=1
+	else
+		warn "/proc/1/status 显示 systemd 没有 CAP_SYS_ADMIN，或读不到；服务单元不写 RestrictSUIDSGID=、PrivateDevices=、RestrictAddressFamilies="
+	fi
 	unit_new="$(mktemp "$UNIT.install-XXXXXX")"
-	cat >"$unit_new" <<UNIT
+	{
+		cat <<UNIT
 [Unit]
 Description=monitor hub
 After=network-online.target
@@ -338,24 +371,37 @@ Restart=always
 RestartSec=5
 # The database and the themes/ directory beside it live in data/, which is the
 # only path this service may write to, excluding even the binary above it.
+#
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= each install
+# a seccomp filter (PrivateDevices= also mounts a private /dev), so they are
+# written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin). The mount
+# sandboxing below needs no capability: where unshare() fails, systemd runs the
+# unit without it.
 User=$USER_NAME
 WorkingDirectory=$ROOT
 ReadWritePaths=$DATA
 NoNewPrivileges=yes
+UNIT
+		if [ -n "$SECCOMP" ]; then
+			cat <<'UNIT'
 RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 PrivateDevices=yes
 # AF_UNIX is what if_nametoindex(3) opens to read a nameserver such as
 # fe80::1%wlan0 in resolv.conf; without it musl skips that nameserver, and when
 # it is the only one every lookup fails with "Try again".
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UNIT
+		fi
+		cat <<'UNIT'
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+	} >"$unit_new"
 	chmod 0644 "$unit_new"
 
 	# Keep the old binary until the new one has proved it starts: a failed upgrade

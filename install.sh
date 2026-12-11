@@ -430,6 +430,32 @@ ENV
 	[ -z "$IFACE" ] || printf 'MONITOR_IFACE=%s\n' "$IFACE" >>"$STAGE/agent.env"
 )
 
+# Whether systemd holds CAP_SYS_ADMIN, which installing the unit's seccomp
+# filters under User= requires: a container that left the capability out of
+# its bounding set (rootless Podman, LXC without it) fails the unit at step USER
+# with 217/USER and "Failed to keep CAP_SYS_ADMIN". PID 1 is read rather than
+# this shell, whose sets may hold more (entered with nsenter) or less (run from
+# a restricted service) than systemd's. Both CapBnd and CapEff must carry bit
+# 21, 0x200000, which lies in the low 32 bits, so only their last eight hex
+# digits are matched. An unreadable status counts as absent: the unit then
+# starts with less sandboxing instead of not starting.
+has_cap_sys_admin() {
+	for cap_set in CapBnd CapEff; do
+		cap_bits=$(sed -n "s/^$cap_set:[[:space:]]*//p" /proc/1/status 2>/dev/null | tr -d '[:space:]')
+		[ -n "$cap_bits" ] || return 1
+		# Anything but 1-16 hex digits is not a capability mask.
+		case "$cap_bits" in
+		*[!0-9a-fA-F]* | ?????????????????*) return 1 ;;
+		esac
+		while [ ${#cap_bits} -lt 8 ]; do cap_bits=0$cap_bits; done
+		# Bit 21 is 0x2 of the third digit of the low eight; 2367abef carry it.
+		case "${cap_bits#"${cap_bits%????????}"}" in
+		??[2367abefABEF]?????) ;;
+		*) return 1 ;;
+		esac
+	done
+}
+
 # The service definition is staged beside its final name for the reason the
 # files above are: /etc commonly shares a disk with $ROOT.
 if [ "$INIT" = openrc ]; then
@@ -463,8 +489,15 @@ start_pre() {
 RC
 else
 	SERVICE_FILE="$UNIT_FILE"
+	SECCOMP=""
+	if has_cap_sys_admin; then
+		SECCOMP=1
+	else
+		echo "warning: /proc/1/status shows no CAP_SYS_ADMIN for systemd, or could not be read; the unit leaves out RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies=" >&2
+	fi
 	SERVICE_NEW=$(mktemp "$UNIT_FILE.install-XXXXXX")
-	cat >"$SERVICE_NEW" <<UNIT
+	{
+		cat <<UNIT
 [Unit]
 Description=monitor agent
 After=network-online.target
@@ -480,13 +513,19 @@ RestartSec=5
 # created, as in an LXC container without nesting, systemd skips ProtectSystem=
 # and the other mount sandboxing for a unit with a static User=, but refuses to
 # start one with DynamicUser= and exits 226/NAMESPACE. DynamicUser= also implied
-# RestrictSUIDSGID=, which is therefore stated below.
+# RestrictSUIDSGID=, which is therefore stated below where systemd can apply it.
+#
+# RestrictSUIDSGID=, PrivateDevices= and RestrictAddressFamilies= each install
+# a seccomp filter (PrivateDevices= also mounts a private /dev), so they are
+# written only where systemd holds CAP_SYS_ADMIN (has_cap_sys_admin). The mount
+# sandboxing below needs no capability: where unshare() fails, systemd runs the
+# unit without it.
 User=monitor-agent
 NoNewPrivileges=yes
+UNIT
+		if [ -n "$SECCOMP" ]; then
+			cat <<'UNIT'
 RestrictSUIDSGID=yes
-ProtectSystem=strict
-ProtectHome=yes
-PrivateTmp=yes
 PrivateDevices=yes
 # AF_NETLINK is how getifaddrs(3) obtains this host's own addresses from the
 # kernel; without it the agent reports none. AF_UNIX is what if_nametoindex(3)
@@ -494,11 +533,18 @@ PrivateDevices=yes
 # musl skips that nameserver, and when it is the only one every lookup fails
 # with "Try again".
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+UNIT
+		fi
+		cat <<'UNIT'
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
 MemoryMax=64M
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+	} >"$SERVICE_NEW"
 	chmod 0644 "$SERVICE_NEW"
 fi
 
