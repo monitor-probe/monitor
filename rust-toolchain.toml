@@ -1,0 +1,7 @@
+# CI and the release builds compile with exactly this toolchain: a tag rebuilt
+# later yields the same binaries, and a new stable release cannot fail CI on
+# unchanged code. Raise it deliberately, fixing any new lints in the same change.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

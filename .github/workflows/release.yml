@@ -43,9 +43,8 @@ jobs:
       - run: npm ci && npm run build
         working-directory: web-admin
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # The toolchain comes from rust-toolchain.toml; cross builds with it.
+      - run: rustup toolchain install && rustup target add ${{ matrix.target }}
 
       - run: cargo install --locked cross
       - run: cross build --release --locked --target ${{ matrix.target }}
