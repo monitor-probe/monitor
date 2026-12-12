@@ -61,6 +61,10 @@ unwrap_used = "warn"
 dbg_macro = "warn"
 todo = "warn"
 
+[lints.cargo]
+# A dependency nothing uses still costs compile time and audit surface.
+unused_dependencies = "deny"
+
 [profile.release]
 codegen-units = 1
 lto = true

@@ -38,9 +38,8 @@ jobs:
       - run: npm ci && npm run lint && npm test && npm run build
         working-directory: web-admin
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # The toolchain and its components come from rust-toolchain.toml.
+      - run: rustup toolchain install
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
