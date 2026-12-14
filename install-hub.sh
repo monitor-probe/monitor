@@ -282,8 +282,10 @@ install_hub() {
 	if command -v ss >/dev/null 2>&1; then
 		holder="$(ss -ltnpH "sport = :$PORT" 2>/dev/null |
 			sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -1)"
-		if [ -n "$holder" ] &&
-			[ "$holder" != "$(systemctl show -p MainPID --value "$SERVICE" 2>/dev/null)" ]; then
+		# show --value needs systemd 230; CentOS 7 ships 219, where it fails and
+		# the empty result would report the hub itself as the conflict.
+		main="$(systemctl show -p MainPID "$SERVICE" 2>/dev/null | sed -n 's/^MainPID=//p')"
+		if [ -n "$holder" ] && [ "$holder" != "$main" ]; then
 			die "端口 $PORT 已被其它程序占用，换一个：--port <n>"
 		fi
 	fi
